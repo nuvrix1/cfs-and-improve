@@ -1,0 +1,1756 @@
+diff --git a/codex-rs/tui/src/app/event_dispatch.rs b/codex-rs/tui/src/app/event_dispatch.rs
+--- a/codex-rs/tui/src/app/event_dispatch.rs
++++ b/codex-rs/tui/src/app/event_dispatch.rs
+@@ -1,3 +1,4 @@
++// Modified from OpenAI Codex for /improve prompt review.
+ //! AppEvent dispatch for the TUI app.
+ //!
+ //! This module contains the exhaustive `AppEvent` dispatcher and exit-mode handling. Large domain
+@@ -1255,6 +1256,25 @@
+                     self.insert_history_cell(tui, cell);
+                 }
+             }
++            AppEvent::ImprovePrompt { thread_id, context_tx } => {
++                if !context_tx.is_closed()
++                    && let Some(context) = self.prompt_review_context(thread_id)
++                {
++                    let _ = context_tx.send(context);
++                }
++            }
++            AppEvent::FirstPromptDecision {
++                id,
++                text,
++                queue_after_turn,
++            } => {
++                self.chat_widget.finish_first_prompt_review(
++                    id,
++                    text,
++                    queue_after_turn,
++                );
++                tui.frame_requester().schedule_frame();
++            }
+             AppEvent::FollowTranscript => {
+                 self.transcript_view.jump_to_latest();
+                 tui.frame_requester().schedule_frame();
+diff --git a/codex-rs/tui/src/app/recap.rs b/codex-rs/tui/src/app/recap.rs
+--- a/codex-rs/tui/src/app/recap.rs
++++ b/codex-rs/tui/src/app/recap.rs
+@@ -1,3 +1,4 @@
++// Modified from OpenAI Codex for /improve prompt review.
+ //! Schedules and generates bounded recaps through the existing temporary request path.
+ //! The TUI opt-out suppresses automatic scheduling and requests, but not manual `/recap`.
+ 
+@@ -169,6 +170,20 @@
+         }
+     }
+ 
++    pub(super) fn prompt_review_context(&self, thread_id: ThreadId) -> Option<String> {
++        // Widget ownership can change before the queued reset replaces the transcript.
++        (self.pending_thread_switch_resets == 0
++            && self.current_displayed_thread_id() == Some(thread_id)
++            && self.chat_widget.thread_id() == Some(thread_id))
++        .then(|| {
++            if std::env::var("CODEX_IMPROVE_CONTEXT").as_deref() == Ok("1") {
++                history::prompt_review_history(&self.transcript_cells)
++            } else {
++                String::new()
++            }
++        })
++    }
++
+     pub(super) fn request_recap(
+         &mut self,
+         app_server: &AppServerSession,
+diff --git a/codex-rs/tui/src/app/recap_history.rs b/codex-rs/tui/src/app/recap_history.rs
+--- a/codex-rs/tui/src/app/recap_history.rs
++++ b/codex-rs/tui/src/app/recap_history.rs
+@@ -1,3 +1,4 @@
++// Modified from OpenAI Codex for /improve prompt review.
+ //! Selects recent visible exchanges without reading tools, reasoning, or another thread's history.
+ //! A newer unanswered request is retained once; excerpts preserve both ends within a byte limit.
+ 
+@@ -8,6 +9,8 @@
+ use crate::history_cell::AgentMarkdownCell;
+ use crate::history_cell::AgentMessageCell;
+ use crate::history_cell::HistoryCell;
++use crate::history_cell::ProposedPlanCell;
++use crate::history_cell::ProposedPlanStreamCell;
+ use crate::history_cell::UserHistoryCell;
+ 
+ pub(super) const RECAP_HISTORY_MAX_TURNS: usize = 8;
+@@ -15,7 +18,15 @@
+ const EXCERPT_MARKER: &str = "\n[... excerpted ...]\n";
+ 
+ pub(super) fn recap_history(cells: &[Arc<dyn HistoryCell>]) -> String {
+-    let exchanges = recent_exchanges(cells);
++    recent_history(cells, /*include_proposed_plans*/ false)
++}
++
++pub(super) fn prompt_review_history(cells: &[Arc<dyn HistoryCell>]) -> String {
++    recent_history(cells, /*include_proposed_plans*/ true)
++}
++
++fn recent_history(cells: &[Arc<dyn HistoryCell>], include_proposed_plans: bool) -> String {
++    let exchanges = recent_exchanges(cells, include_proposed_plans);
+     let Some(latest) = exchanges.last() else {
+         return String::new();
+     };
+@@ -102,27 +113,37 @@
+ }
+ 
+ // Adjacent user cells preserve steering as part of one request.
+-fn recent_exchanges(cells: &[Arc<dyn HistoryCell>]) -> Vec<Exchange> {
++fn recent_exchanges(cells: &[Arc<dyn HistoryCell>], include_proposed_plans: bool) -> Vec<Exchange> {
+     let mut exchanges = Vec::new();
+     let mut current = Exchange::default();
+     let mut answered = 0;
+     for cell in cells.iter().rev() {
+         let is_user = if cell.as_any().is::<UserHistoryCell>() {
+             true
+-        } else if cell.as_any().is::<AgentMarkdownCell>() || cell.as_any().is::<AgentMessageCell>()
++        } else if cell.as_any().is::<AgentMarkdownCell>()
++            || cell.as_any().is::<AgentMessageCell>()
++            || (include_proposed_plans
++                && (cell.as_any().is::<ProposedPlanCell>()
++                    || cell.as_any().is::<ProposedPlanStreamCell>()))
+         {
+             false
+         } else {
+             continue;
+         };
+-        let mut content = cell
+-            .raw_lines()
+-            .iter()
+-            .map(ToString::to_string)
+-            .collect::<Vec<_>>()
+-            .join("\n")
+-            .trim()
+-            .to_owned();
++        let content = cell
++            .as_any()
++            .downcast_ref::<AgentMarkdownCell>()
++            .map_or_else(
++                || {
++                    cell.raw_lines()
++                        .iter()
++                        .map(ToString::to_string)
++                        .collect::<Vec<_>>()
++                        .join("\n")
++                },
++                |cell| cell.original_markdown().to_owned(),
++            );
++        let mut content = content.trim().to_owned();
+         if content.is_empty() {
+             continue;
+         }
+diff --git a/codex-rs/tui/src/app_event.rs b/codex-rs/tui/src/app_event.rs
+--- a/codex-rs/tui/src/app_event.rs
++++ b/codex-rs/tui/src/app_event.rs
+@@ -1,3 +1,4 @@
++// Modified from OpenAI Codex for /improve prompt review.
+ //! Application-level events used to coordinate UI actions.
+ //!
+ //! `AppEvent` is the internal message bus between UI components and the top-level `App` loop.
+@@ -1437,6 +1438,19 @@
+     /// Background output and later refreshes must preserve the user's reading position.
+     FollowTranscript,
+ 
++    /// Supply the active thread's recent conversation to its pending prompt review.
++    ImprovePrompt {
++        thread_id: ThreadId,
++        context_tx: tokio::sync::oneshot::Sender<String>,
++    },
++
++    /// A completed composer review may only submit into the widget that opened it.
++    FirstPromptDecision {
++        id: u64,
++        text: Option<String>,
++        queue_after_turn: bool,
++    },
++
+     InsertHistoryCell(Box<dyn HistoryCell>),
+     InsertRecoveredHistoryCell {
+         cell: Box<dyn HistoryCell>,
+diff --git a/codex-rs/tui/src/bottom_pane/chat_composer.rs b/codex-rs/tui/src/bottom_pane/chat_composer.rs
+--- a/codex-rs/tui/src/bottom_pane/chat_composer.rs
++++ b/codex-rs/tui/src/bottom_pane/chat_composer.rs
+@@ -1,3 +1,4 @@
++// Modified from OpenAI Codex for /improve prompt review.
+ //! Numeric Vim prefixes stay in the textarea and keep counted operators in one undo transaction.
+ //! Explicit paste and removing the shell prefix cancel bare counts before starting their edits.
+ //! The chat composer is the bottom-pane text input state machine.
+@@ -12,7 +13,8 @@
+ //! and input classification share a clock, including in paused-time tests. Copy shortcuts and right
+ //! clicks preserve selected draft text.
+ //! Local recall retains full draft metadata for composer submissions and accepted command-line
+-//! initial prompts; transcript replay seeds earlier prompts separately.
++//! initial prompts; transcript replay seeds earlier prompts separately. Explicit `/improve` drafts
++//! go directly to the prompt editor and stay out of slash-command recall.
+ //! When enabled, fullscreen right-click paste requires an editable composer without a selection,
+ //! search, or blocking view. The app reads clipboard text asynchronously and delivers a normal
+ //! paste only while the same thread, draft, and cursor remain eligible. Intervening input or focus
+@@ -3352,10 +3354,19 @@
+             let original_pending_pastes = self.draft.pending_pastes.clone();
+             let raw_text = self.draft.textarea.text();
+             let defer_slash_validation = self.slash_input().should_parse_on_dequeue(raw_text);
++            let slash_name = parse_slash_name(raw_text).map(|(name, _, _)| name);
+             let preserve_pending_pastes = defer_slash_validation
+-                && !self.draft.pending_pastes.is_empty()
+-                && parse_slash_name(raw_text)
+-                    .is_some_and(|(name, _, _)| name == SlashCommand::Goal.command());
++                && slash_name == Some(SlashCommand::Goal.command())
++                && !self.draft.pending_pastes.is_empty();
++            // Bind the editor to this composer immediately, even with the queue shortcut.
++            if defer_slash_validation
++                && slash_name == Some(SlashCommand::Improve.command())
++                && let Some(result) = self
++                    .try_dispatch_slash_command_with_args()
++                    .or_else(|| self.try_dispatch_bare_slash_command())
++            {
++                return (result, true);
++            }
+             let pending_pastes = if preserve_pending_pastes {
+                 self.draft.pending_pastes.clone()
+             } else {
+@@ -3588,7 +3599,10 @@
+     /// commits the staged entry after dispatch so command recall follows the submitted text, not
+     /// the command outcome.
+     fn stage_slash_command_history(&mut self, command: &SlashCommandItem) {
+-        if matches!(command, SlashCommandItem::Builtin(SlashCommand::Clear)) {
++        if matches!(
++            command,
++            SlashCommandItem::Builtin(SlashCommand::Clear | SlashCommand::Improve)
++        ) {
+             return;
+         }
+         self.stage_slash_command_history_text(self.draft.textarea.text().trim().to_string());
+@@ -3599,7 +3613,10 @@
+     /// Popup filtering text can be partial, so recording the selected command avoids recalling
+     /// `/di` after the user actually accepted `/diff`.
+     fn stage_selected_slash_command_history(&mut self, command: &CommandItem) {
+-        if matches!(command, CommandItem::Builtin(SlashCommand::Clear)) {
++        if matches!(
++            command,
++            CommandItem::Builtin(SlashCommand::Clear | SlashCommand::Improve)
++        ) {
+             return;
+         }
+         self.stage_slash_command_history_text(format!("/{}", command.command()));
+diff --git a/codex-rs/tui/src/bottom_pane/first_prompt.rs b/codex-rs/tui/src/bottom_pane/first_prompt.rs
+new file mode 100644
+--- /dev/null
++++ b/codex-rs/tui/src/bottom_pane/first_prompt.rs
+@@ -0,0 +1,521 @@
++// SPDX-License-Identifier: Apache-2.0
++//! Editable review of an explicit /improve rewrite.
++
++use super::CancellationEvent;
++use super::bottom_pane_view::BottomPaneView;
++use super::bottom_pane_view::ViewCompletion;
++use super::paste_burst::PasteBurst;
++use super::textarea::TextArea;
++use super::textarea::TextAreaState;
++use crate::app_event::AppEvent;
++use crate::app_event_sender::AppEventSender;
++use crate::first_prompt;
++use crate::key_hint::has_ctrl_or_alt;
++use crate::render::renderable::Renderable;
++use crate::tui::FrameRequester;
++use crossterm::event::KeyCode;
++use crossterm::event::KeyEvent;
++use crossterm::event::KeyEventKind;
++use crossterm::event::KeyModifiers;
++use futures::FutureExt;
++use futures::future::Shared;
++use ratatui::buffer::Buffer;
++use ratatui::layout::Rect;
++use ratatui::style::Stylize;
++use ratatui::text::Line;
++use ratatui::widgets::Clear;
++use ratatui::widgets::Paragraph;
++use ratatui::widgets::StatefulWidgetRef;
++use ratatui::widgets::Widget;
++use ratatui::widgets::Wrap;
++use std::cell::Cell;
++use std::cell::RefCell;
++use std::future::Future;
++use std::path::PathBuf;
++use std::time::Instant;
++use tokio::sync::oneshot;
++use tokio_util::task::AbortOnDropHandle;
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Action {
++    Improve,
++    ImproveAndSend,
++}
++
++const ACTIONS: [Action; 2] = [Action::Improve, Action::ImproveAndSend];
++
++impl Action {
++    fn label(self) -> &'static str {
++        match self {
++            Self::Improve => "Improve for review",
++            Self::ImproveAndSend => "Improve and send",
++        }
++    }
++}
++
++struct Improvement {
++    text: String,
++    send: bool,
++}
++
++struct Pending {
++    result: oneshot::Receiver<Result<Improvement, String>>,
++    _task: AbortOnDropHandle<()>,
++}
++
++pub(crate) struct FirstPromptView {
++    id: u64,
++    original: String,
++    goal: bool,
++    session_context: Shared<oneshot::Receiver<String>>,
++    cwd: PathBuf,
++    tx: AppEventSender,
++    frame: FrameRequester,
++    profile: Option<String>,
++    editor: TextArea,
++    editor_state: RefCell<TextAreaState>,
++    paste_burst: PasteBurst,
++    reference_scroll: u16,
++    // Last laid-out viewport height and final valid scroll offset.
++    reference_viewport: Cell<(u16, u16)>,
++    selected_action: Option<usize>,
++    status: String,
++    pending: Option<Pending>,
++    completion: Option<ViewCompletion>,
++}
++
++impl FirstPromptView {
++    pub(crate) fn new(
++        id: u64,
++        original: String,
++        goal: bool,
++        session_context: oneshot::Receiver<String>,
++        cwd: PathBuf,
++        tx: AppEventSender,
++        frame: FrameRequester,
++        profile: Option<String>,
++    ) -> Self {
++        let mut view = Self {
++            id,
++            original,
++            goal,
++            session_context: session_context.shared(),
++            cwd,
++            tx,
++            frame,
++            profile,
++            editor: TextArea::new(),
++            editor_state: RefCell::default(),
++            paste_burst: PasteBurst::default(),
++            reference_scroll: 0,
++            reference_viewport: Cell::new((1, 0)),
++            selected_action: None,
++            status: String::new(),
++            pending: None,
++            completion: None,
++        };
++        view.editor.set_text_clearing_elements(&view.original);
++        view.editor.set_cursor(view.original.len());
++        view.improve(false);
++        view
++    }
++
++    fn start(&mut self, work: impl Future<Output = Result<Improvement, String>> + Send + 'static) {
++        let (tx, result) = oneshot::channel();
++        let frame = self.frame.clone();
++        let task = tokio::spawn(async move {
++            let _ = tx.send(work.await);
++            frame.schedule_frame();
++        });
++        self.pending = Some(Pending {
++            result,
++            _task: AbortOnDropHandle::new(task),
++        });
++        self.status.clear();
++    }
++
++    fn improve(&mut self, send: bool) {
++        let draft = self.editor.text().to_string();
++        if draft.trim().is_empty() {
++            self.status = "Enter a draft to improve.".into();
++            return;
++        }
++        let context = self.session_context.clone();
++        let cwd = self.cwd.clone();
++        let profile = self.profile.clone();
++        self.start(async move {
++            let context = context.await.map_err(|_| {
++                "Session context is unavailable. Press Esc and run /improve again.".to_owned()
++            })?;
++            let text =
++                first_prompt::improve(draft, context, cwd, profile).await?;
++            Ok(Improvement { text, send })
++        });
++    }
++
++    fn finish(&mut self, text: Option<String>, queue_after_turn: bool) {
++        if self.completion.is_some() || text.as_deref().is_some_and(|draft| draft.trim().is_empty())
++        {
++            return;
++        }
++        self.pending = None;
++        self.completion = Some(if text.is_some() {
++            ViewCompletion::Accepted
++        } else {
++            ViewCompletion::Cancelled
++        });
++        self.tx.send(AppEvent::FirstPromptDecision {
++            id: self.id,
++            text,
++            queue_after_turn,
++        });
++    }
++
++    fn set_draft(&mut self, text: &str) {
++        self.draft_changed();
++        self.editor.set_text_clearing_elements(text);
++        self.editor.set_cursor(text.len());
++    }
++
++    fn apply_result(&mut self, result: Result<Improvement, String>) {
++        match result {
++            Ok(Improvement { text, send }) => {
++                if let Err(error) = first_prompt::check_text(&text) {
++                    self.status = error;
++                } else if send {
++                    self.finish(Some(text), /*queue_after_turn*/ false);
++                } else {
++                    self.set_draft(&text);
++                    self.status.clear();
++                }
++            }
++            Err(message) => self.status = message,
++        }
++    }
++
++    fn activate_action(&mut self, index: usize) {
++        self.selected_action = None;
++        match ACTIONS[index] {
++            Action::Improve => self.improve(false),
++            Action::ImproveAndSend => self.improve(true),
++        }
++    }
++
++    fn hints(&self) -> String {
++        let can_queue = !self.goal;
++        let mut hints = if self.pending.is_some() {
++            vec!["Esc edit original"]
++        } else if self.selected_action.is_some() {
++            vec![
++                "↑/↓ choose",
++                "Enter activate",
++                if can_queue {
++                    "Shift+Tab edit draft"
++                } else {
++                    "Tab edit draft"
++                },
++                "Esc edit original",
++            ]
++        } else if can_queue {
++            vec![
++                "Enter send",
++                "Tab send after turn",
++                "Alt+Enter newline",
++                "Shift+Tab actions",
++                "Esc edit original",
++            ]
++        } else {
++            vec![
++                "Enter send",
++                "Alt+Enter newline",
++                "Tab actions",
++                "Esc edit original",
++            ]
++        };
++        if self.reference_viewport.get().1 > 0 {
++            hints.push("PgUp/PgDn scroll");
++        }
++        hints.join(" · ")
++    }
++
++    fn footer(&self) -> Paragraph<'_> {
++        let mut rows = Vec::new();
++        if let Some(selected) = self.selected_action {
++            for (index, action) in ACTIONS.iter().enumerate() {
++                let label = action.label();
++                rows.push(if selected == index {
++                    Line::from(format!("› {label}").bold())
++                } else {
++                    Line::from(format!("  {label}"))
++                });
++            }
++        }
++        rows.push(Line::from(self.hints().dim()));
++        Paragraph::new(rows).wrap(Wrap { trim: false })
++    }
++
++    fn reference(&self) -> Paragraph<'_> {
++        Paragraph::new(self.original.as_str()).wrap(Wrap { trim: false })
++    }
++
++    fn sections(&self, area: Rect) -> (Rect, Rect, Rect, Rect, Rect, Rect) {
++        let inset = u16::from(area.width > 2);
++        let width = area.width.saturating_sub(2 * inset);
++        let height = area.height;
++        // Keep a helper failure visible even when the composer is only one row tall.
++        // Give the editor a row alongside the error whenever both fit.
++        let status_rows = if self.status.is_empty() {
++            0
++        } else {
++            wrapped(&self.status)
++                .desired_height(width)
++                .min(3)
++                .min(height.saturating_sub(u16::from(height > 1)))
++        };
++        let available = height - status_rows;
++        let title_rows = u16::from(available > 1);
++        let footer_rows = self
++            .footer()
++            .desired_height(width)
++            .min(available.saturating_sub(3));
++        let body = available - title_rows - footer_rows;
++        let label_rows = u16::from(body >= 2);
++        let reference_rows = self
++            .reference()
++            .desired_height(width)
++            .min(5)
++            .min(body.saturating_sub(label_rows + 1));
++        let editor_rows = body.saturating_sub(reference_rows + label_rows);
++        let mut y = area.y;
++        let mut section = |rows: u16| {
++            let rect = Rect::new(area.x.saturating_add(inset), y, width, rows);
++            y = y.saturating_add(rows);
++            rect
++        };
++        (
++            section(title_rows),
++            section(reference_rows),
++            section(label_rows),
++            section(editor_rows),
++            section(status_rows),
++            section(footer_rows),
++        )
++    }
++
++    fn draft_changed(&mut self) {
++        self.reference_scroll = 0;
++    }
++}
++
++fn wrapped(text: &str) -> Paragraph<'_> {
++    Paragraph::new(text).wrap(Wrap { trim: false })
++}
++
++impl BottomPaneView for FirstPromptView {
++    fn handle_key_event(&mut self, key: KeyEvent) {
++        if self.completion.is_some() || key.kind == KeyEventKind::Release {
++            return;
++        }
++        if key.modifiers.is_empty() {
++            match key.code {
++                KeyCode::Esc => {
++                    self.finish(None, /*queue_after_turn*/ false);
++                    return;
++                }
++                KeyCode::PageUp | KeyCode::PageDown => {
++                    let (page, max_scroll) = self.reference_viewport.get();
++                    self.reference_scroll = if key.code == KeyCode::PageUp {
++                        self.reference_scroll.saturating_sub(page)
++                    } else {
++                        self.reference_scroll.saturating_add(page).min(max_scroll)
++                    };
++                    return;
++                }
++                _ => {}
++            }
++        }
++        if self.pending.is_some() {
++            return;
++        }
++        let now = Instant::now();
++        let can_queue = !self.goal;
++        let tab = key.code == KeyCode::Tab && key.modifiers.is_empty();
++        let action_menu = if can_queue {
++            matches!(
++                (key.code, key.modifiers),
++                (KeyCode::BackTab, KeyModifiers::NONE | KeyModifiers::SHIFT)
++                    | (KeyCode::Tab, KeyModifiers::SHIFT)
++            )
++        } else {
++            tab
++        };
++        if tab || action_menu {
++            if key.kind == KeyEventKind::Press {
++                if tab
++                    && self.selected_action.is_none()
++                    && self.paste_burst.direct_insert_newline_should_insert(now)
++                {
++                    self.editor.insert_str("\t");
++                    self.paste_burst.extend_window(now);
++                    self.draft_changed();
++                } else if action_menu {
++                    self.selected_action = if self.selected_action.is_some() {
++                        None
++                    } else {
++                        Some(0)
++                    };
++                    self.paste_burst.clear_after_explicit_paste();
++                } else if self.selected_action.is_none() {
++                    self.finish(
++                        Some(self.editor.text().to_owned()),
++                        /*queue_after_turn*/ true,
++                    );
++                }
++            }
++            return;
++        }
++        if let Some(selected) = self.selected_action {
++            let count = ACTIONS.len();
++            if key.modifiers.is_empty() {
++                match key.code {
++                    KeyCode::Up => self.selected_action = Some((selected + count - 1) % count),
++                    KeyCode::Down => self.selected_action = Some((selected + 1) % count),
++                    KeyCode::Enter if key.kind == KeyEventKind::Press => {
++                        self.activate_action(selected)
++                    }
++                    _ => {}
++                }
++            }
++            return;
++        }
++        let has_text = !self.editor.text().trim().is_empty();
++        match (key.code, key.modifiers) {
++            (KeyCode::Enter, KeyModifiers::NONE) => {
++                if self.paste_burst.direct_insert_newline_should_insert(now) {
++                    self.editor.insert_str("\n");
++                    self.paste_burst.extend_window(now);
++                    self.draft_changed();
++                } else if has_text && key.kind == KeyEventKind::Press {
++                    self.finish(
++                        Some(self.editor.text().to_string()),
++                        /*queue_after_turn*/ false,
++                    );
++                }
++            }
++            (KeyCode::Enter, KeyModifiers::ALT | KeyModifiers::SHIFT) => {
++                self.editor.insert_str("\n");
++                self.draft_changed();
++            }
++            _ => {
++                if matches!(key.code, KeyCode::Char(_)) && !has_ctrl_or_alt(key.modifiers) {
++                    if self.paste_burst.on_plain_char_no_hold(now).is_some() {
++                        self.paste_burst.extend_window(now);
++                    }
++                } else {
++                    self.paste_burst.clear_after_explicit_paste();
++                }
++                let previous = self.editor.text().to_owned();
++                self.editor.input(key);
++                if previous != self.editor.text() {
++                    self.draft_changed();
++                }
++            }
++        }
++    }
++
++    fn handle_paste(&mut self, pasted: String) -> bool {
++        if self.pending.is_some() || self.selected_action.is_some() || pasted.is_empty() {
++            return false;
++        }
++        self.editor.insert_str(&pasted);
++        self.draft_changed();
++        self.paste_burst.clear_after_explicit_paste();
++        true
++    }
++
++    fn pre_draw_tick(&mut self, _now: Instant) -> bool {
++        let Some(pending) = &mut self.pending else {
++            return false;
++        };
++        let result = match pending.result.try_recv() {
++            Ok(result) => result,
++            Err(oneshot::error::TryRecvError::Empty) => return false,
++            Err(oneshot::error::TryRecvError::Closed) => {
++                Err("The prompt helper stopped.".to_string())
++            }
++        };
++        self.pending = None;
++        self.apply_result(result);
++        true
++    }
++
++    fn view_id(&self) -> Option<&'static str> {
++        Some("first-prompt")
++    }
++
++    fn on_ctrl_c(&mut self) -> CancellationEvent {
++        self.finish(None, /*queue_after_turn*/ false);
++        CancellationEvent::Handled
++    }
++
++    fn is_complete(&self) -> bool {
++        self.completion.is_some()
++    }
++
++    fn completion(&self) -> Option<ViewCompletion> {
++        self.completion
++    }
++}
++
++impl Renderable for FirstPromptView {
++    fn desired_height(&self, width: u16) -> u16 {
++        let width = width.saturating_sub(2).max(1);
++        let status_rows = if self.status.is_empty() {
++            0
++        } else {
++            wrapped(&self.status).desired_height(width).min(3)
++        };
++        let editor_rows = 1 + self.editor.desired_height(width).clamp(1, 8);
++        1u16.saturating_add(self.reference().desired_height(width).min(5))
++            .saturating_add(editor_rows)
++            .saturating_add(status_rows)
++            .saturating_add(self.footer().desired_height(width))
++    }
++
++    fn render(&self, area: Rect, buf: &mut Buffer) {
++        if area.is_empty() {
++            return;
++        }
++        let (title, reference, label, editor, status, hints) = self.sections(area);
++        Clear.render(area, buf);
++        Line::from("Original".bold()).render(title, buf);
++        let max_scroll = self
++            .reference()
++            .desired_height(reference.width)
++            .saturating_sub(reference.height);
++        self.reference_viewport
++            .set((reference.height.max(1), max_scroll));
++        self.reference()
++            .scroll((self.reference_scroll.min(max_scroll), 0))
++            .render(reference, buf);
++        let draft_label = if self.goal { "Goal objective" } else { "Draft" };
++        Line::from(draft_label.bold()).render(label, buf);
++        StatefulWidgetRef::render_ref(
++            &(&self.editor),
++            editor,
++            buf,
++            &mut self.editor_state.borrow_mut(),
++        );
++        wrapped(&self.status).render(status, buf);
++        self.footer().render(hints, buf);
++    }
++
++    fn cursor_pos(&self, area: Rect) -> Option<(u16, u16)> {
++        if self.pending.is_some() || self.selected_action.is_some() {
++            return None;
++        }
++        let (_, _, _, editor, _, _) = self.sections(area);
++        self.editor
++            .cursor_pos_with_state(editor, *self.editor_state.borrow())
++    }
++}
+diff --git a/codex-rs/tui/src/bottom_pane/mod.rs b/codex-rs/tui/src/bottom_pane/mod.rs
+--- a/codex-rs/tui/src/bottom_pane/mod.rs
++++ b/codex-rs/tui/src/bottom_pane/mod.rs
+@@ -1,3 +1,4 @@
++// Modified from OpenAI Codex for /improve prompt review.
+ //! The bottom pane is the interactive footer of the chat UI.
+ //!
+ //! The pane owns the [`ChatComposer`] (editable prompt input) and a stack of transient
+@@ -161,6 +162,8 @@
+ mod effort_status_line;
+ mod experimental_features_view;
+ mod file_search_popup;
++mod first_prompt;
++pub(crate) use first_prompt::FirstPromptView;
+ mod footer;
+ mod list_selection_view;
+ mod memories_settings_view;
+diff --git a/codex-rs/tui/src/chatwidget.rs b/codex-rs/tui/src/chatwidget.rs
+--- a/codex-rs/tui/src/chatwidget.rs
++++ b/codex-rs/tui/src/chatwidget.rs
+@@ -1,3 +1,4 @@
++// Modified from OpenAI Codex for /improve prompt review.
+ //! The main Codex TUI chat surface.
+ //!
+ //! `ChatWidget` consumes protocol events, builds and updates history cells, and drives rendering
+@@ -285,6 +286,7 @@
+ mod provider_error;
+ mod reconnect;
+ use self::input_queue::InputQueueState;
++mod first_prompt_review;
+ mod image_submission;
+ mod input_flow;
+ mod input_receipts;
+@@ -758,6 +760,7 @@
+     // history has been rendered so resumed/forked prompts keep chronological
+     // order.
+     suppress_initial_user_message_submit: bool,
++    prompt_review: Option<first_prompt_review::PromptReview>,
+     input_queue: InputQueueState,
+     /// Hold this conversation's queued input until its reply stream is usable.
+     pub(crate) thread_stream_disconnected: bool,
+diff --git a/codex-rs/tui/src/chatwidget/constructor.rs b/codex-rs/tui/src/chatwidget/constructor.rs
+--- a/codex-rs/tui/src/chatwidget/constructor.rs
++++ b/codex-rs/tui/src/chatwidget/constructor.rs
+@@ -1,3 +1,4 @@
++// Modified from OpenAI Codex for /improve prompt review.
+ //! Construction and initial wiring for `ChatWidget`.
+ 
+ use super::*;
+@@ -345,6 +346,7 @@
+             startup_tooltip_override,
+             suppress_session_configured_redraw: false,
+             suppress_initial_user_message_submit: false,
++            prompt_review: None,
+             pending_notification: None,
+             quit_shortcut_expires_at: None,
+             new_backend_label: None,
+diff --git a/codex-rs/tui/src/chatwidget/first_prompt_review.rs b/codex-rs/tui/src/chatwidget/first_prompt_review.rs
+new file mode 100644
+--- /dev/null
++++ b/codex-rs/tui/src/chatwidget/first_prompt_review.rs
+@@ -0,0 +1,200 @@
++// SPDX-License-Identifier: Apache-2.0
++//! Retain a prompt and its attachments while the composer reviews its text.
++
++use super::*;
++use crate::goal_files::GoalDraft;
++use codex_protocol::user_input::MAX_USER_INPUT_TEXT_CHARS;
++use std::sync::atomic::AtomicU64;
++use std::sync::atomic::Ordering;
++use tokio::sync::oneshot;
++
++pub(super) struct PromptReview {
++    id: u64,
++    pub(super) original: UserMessage,
++    goal_thread: Option<ThreadId>,
++}
++
++impl PromptReview {
++    pub(super) fn composer_message(&self) -> UserMessage {
++        review_composer_message(self.original.clone(), self.goal_thread)
++    }
++}
++
++impl ChatWidget {
++    pub(crate) fn open_session_prompt_review(
++        &mut self,
++        message: UserMessage,
++        context: oneshot::Receiver<String>,
++    ) {
++        self.open_prompt_review(message, context, None);
++    }
++
++    pub(super) fn open_prompt_review(
++        &mut self,
++        original: UserMessage,
++        session_context: oneshot::Receiver<String>,
++        goal_thread: Option<ThreadId>,
++    ) {
++        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
++        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
++        let view = crate::bottom_pane::FirstPromptView::new(
++            id,
++            original.text.clone(),
++            goal_thread.is_some(),
++            session_context,
++            self.config.cwd.to_path_buf(),
++            self.app_event_tx.clone(),
++            self.frame_requester.clone(),
++            self.status_line_config_profile(),
++        );
++        self.prompt_review = Some(PromptReview {
++            id,
++            original,
++            goal_thread,
++        });
++        self.bottom_pane.show_view(Box::new(view));
++    }
++
++    pub(super) fn clear_first_prompt(&mut self) {
++        self.prompt_review = None;
++        self.bottom_pane.dismiss_view_by_id("first-prompt");
++    }
++
++    pub(super) fn cancel_first_prompt_review(&mut self) {
++        if let Some(review) = &self.prompt_review {
++            let id = review.id;
++            self.bottom_pane.dismiss_view_by_id("first-prompt");
++            self.finish_first_prompt_review(id, None, /*queue_after_turn*/ false);
++        }
++    }
++
++    pub(crate) fn finish_first_prompt_review(
++        &mut self,
++        id: u64,
++        text: Option<String>,
++        queue_after_turn: bool,
++    ) {
++        let Some(PromptReview {
++            mut original,
++            goal_thread,
++            ..
++        }) = self.prompt_review.take_if(|review| review.id == id)
++        else {
++            return;
++        };
++        let Some(text) = text else {
++            self.restore_literal_user_message(review_composer_message(original, goal_thread));
++            return;
++        };
++        let unavailable = if self.blocks_direct_input
++            || self.read_only_history
++            || self.thread_stream_disconnected
++            || self.has_misalignment_policy_violation()
++        {
++            Some("Open a connected, writable session to submit this draft.")
++        } else if goal_thread.is_some_and(|thread| self.thread_id != Some(thread)) {
++            Some("Return to the session where you started this goal.")
++        } else if goal_thread.is_some() && !self.config.features.enabled(Feature::Goals) {
++            Some("Goals are disabled in this session.")
++        } else {
++            None
++        };
++        if let Some(error) = unavailable {
++            self.restore_literal_user_message(review_composer_message(original, goal_thread));
++            self.add_error_message(error.to_string());
++            return;
++        }
++        if let Err(error) = set_reviewed_text(&mut original, text) {
++            self.restore_literal_user_message(review_composer_message(original, goal_thread));
++            self.add_error_message(error.to_string());
++            return;
++        }
++        if let Some(thread_id) = goal_thread {
++            self.bottom_pane.record_local_user_message_history(
++                review_composer_message(original.clone(), goal_thread).history_entry(),
++            );
++            self.submit_goal_draft(
++                thread_id,
++                GoalDraft {
++                    objective: original.text,
++                    text_elements: original.text_elements,
++                    pending_pastes: Vec::new(),
++                    local_images: original.local_images,
++                    remote_image_urls: original.remote_image_urls,
++                },
++            );
++            return;
++        }
++        self.bottom_pane
++            .record_local_user_message_history(original.history_entry());
++        if queue_after_turn {
++            if self.queue_user_message_with_options(
++                original,
++                QueuedInputAction::Literal,
++                Vec::new(),
++            ) {
++                self.app_event_tx.send(AppEvent::FollowTranscript);
++            }
++        } else {
++            self.submit_composer_message(original, ShellEscapePolicy::Disallow);
++        }
++    }
++}
++
++/// Reconstruct the editable slash invocation without interpreting any generated text as a command.
++fn review_composer_message(
++    mut original: UserMessage,
++    goal_thread: Option<ThreadId>,
++) -> UserMessage {
++    if goal_thread.is_some() {
++        const PREFIX: &str = "/goal ";
++        original.text.insert_str(0, PREFIX);
++        for element in &mut original.text_elements {
++            element.byte_range.start += PREFIX.len();
++            element.byte_range.end += PREFIX.len();
++        }
++    }
++    original
++}
++
++/// Ranges use UTF-8 byte offsets. Keep each structured occurrence attached to the same
++/// visible token when an edit changes its position, including repeated mentions.
++fn set_reviewed_text(message: &mut UserMessage, text: String) -> Result<(), &'static str> {
++    if text.trim().is_empty() || text.chars().count() > MAX_USER_INPUT_TEXT_CHARS {
++        return Err("The reviewed prompt is empty or too long. Your original draft was restored.");
++    }
++    const LOST_TOKEN: &str =
++        "The rewrite changed an attachment or mention. Your original draft was restored.";
++    let mut elements = Vec::with_capacity(message.text_elements.len());
++    for element in &message.text_elements {
++        let range = element.byte_range;
++        let token = message
++            .text
++            .get(range.start..range.end)
++            .filter(|s| !s.is_empty())
++            .ok_or(LOST_TOKEN)?;
++        let mut original_matches = message.text.match_indices(token);
++        let index = original_matches
++            .position(|(start, _)| start == range.start)
++            .ok_or(LOST_TOKEN)?;
++        let mut new_matches = text.match_indices(token);
++        let (start, _) = new_matches.nth(index).ok_or(LOST_TOKEN)?;
++        if new_matches.count() != original_matches.count() {
++            return Err(LOST_TOKEN);
++        }
++        elements.push(TextElement::new(
++            (start..start + token.len()).into(),
++            Some(token.to_string()),
++        ));
++    }
++    elements.sort_by_key(|element| element.byte_range.start);
++    if elements
++        .windows(2)
++        .any(|pair| pair[0].byte_range.end > pair[1].byte_range.start)
++    {
++        return Err(LOST_TOKEN);
++    }
++    message.text_elements = elements;
++    message.text = text;
++    Ok(())
++}
+diff --git a/codex-rs/tui/src/chatwidget/input_flow.rs b/codex-rs/tui/src/chatwidget/input_flow.rs
+--- a/codex-rs/tui/src/chatwidget/input_flow.rs
++++ b/codex-rs/tui/src/chatwidget/input_flow.rs
+@@ -1,3 +1,4 @@
++// Modified from OpenAI Codex for /improve prompt review.
+ //! User input submission, queue draining, and draft restore flow for `ChatWidget`.
+ //!
+ //! The queue data itself lives in `input_queue`; this module owns the app-level
+@@ -13,6 +14,7 @@
+ 
+ impl ChatWidget {
+     pub(crate) fn set_parent_owned_thread(&mut self) {
++        self.cancel_first_prompt_review();
+         self.cancel_image_submission();
+         self.blocks_direct_input = true;
+         self.bottom_pane.set_parent_owned_thread();
+@@ -133,36 +135,7 @@
+                 {
+                     return;
+                 }
+-                self.app_event_tx.send(AppEvent::FollowTranscript);
+-                let should_submit_now = !self.cloud_input_waiting()
+-                    && self.is_session_configured()
+-                    && !self.is_plan_streaming_in_tui()
+-                    && !self.input_queue.submissions_paused()
+-                    && !self.input_queue.rate_limit_recovery_pending
+-                    && (!self.input_queue.user_turn_pending_start
+-                        || self.turn_lifecycle.agent_turn_running);
+-                if should_submit_now {
+-                    if self.only_user_shell_commands_running()
+-                        && !user_message.text.starts_with('!')
+-                    {
+-                        self.queue_user_message(user_message);
+-                        return;
+-                    }
+-                    // Submitted is emitted when user submits.
+-                    // Reset any reasoning header only when we are actually submitting a turn.
+-                    self.reasoning_buffer.clear();
+-                    self.reasoning_header = None;
+-                    self.reasoning_summary_parts.clear();
+-                    self.set_status_header(String::from("Working"));
+-                    self.submit_user_message_with_history_and_shell_escape_policy(
+-                        user_message,
+-                        UserMessageHistoryRecord::UserMessageText,
+-                        ShellEscapePolicy::Allow,
+-                        UserMessageSource::DirectEnter,
+-                    );
+-                } else {
+-                    self.queue_user_message(user_message);
+-                }
++                self.submit_composer_message(user_message, ShellEscapePolicy::Allow);
+             }
+             InputResult::Queued {
+                 text,
+@@ -195,6 +168,42 @@
+         }
+         if had_modal_or_popup && self.bottom_pane.no_modal_or_popup_active() {
+             self.maybe_send_next_queued_input();
++        }
++    }
++
++    pub(super) fn submit_composer_message(
++        &mut self,
++        user_message: UserMessage,
++        shell_escape_policy: ShellEscapePolicy,
++    ) {
++        self.app_event_tx.send(AppEvent::FollowTranscript);
++        let should_submit_now = !self.cloud_input_waiting()
++            && self.is_session_configured()
++            && !self.is_plan_streaming_in_tui()
++            && !self.input_queue.submissions_paused()
++            && !self.input_queue.rate_limit_recovery_pending
++            && (!self.input_queue.user_turn_pending_start
++                || self.turn_lifecycle.agent_turn_running)
++            && (!self.only_user_shell_commands_running() || user_message.text.starts_with('!'));
++        if should_submit_now {
++            // Submitted is emitted when user submits.
++            // Reset any reasoning header only when we are actually submitting a turn.
++            self.reasoning_buffer.clear();
++            self.reasoning_header = None;
++            self.reasoning_summary_parts.clear();
++            self.set_status_header(String::from("Working"));
++            self.submit_user_message_with_history_and_shell_escape_policy(
++                user_message,
++                UserMessageHistoryRecord::UserMessageText,
++                shell_escape_policy,
++                UserMessageSource::DirectEnter,
++            );
++        } else {
++            let action = match shell_escape_policy {
++                ShellEscapePolicy::Allow => QueuedInputAction::Plain,
++                ShellEscapePolicy::Disallow => QueuedInputAction::Literal,
++            };
++            self.queue_user_message_with_options(user_message, action, Vec::new());
+         }
+     }
+ 
+diff --git a/codex-rs/tui/src/chatwidget/input_restore.rs b/codex-rs/tui/src/chatwidget/input_restore.rs
+--- a/codex-rs/tui/src/chatwidget/input_restore.rs
++++ b/codex-rs/tui/src/chatwidget/input_restore.rs
+@@ -1,3 +1,4 @@
++// Modified from OpenAI Codex for /improve prompt review.
+ //! Input queue restore and thread-input snapshot behavior for `ChatWidget`.
+ 
+ use std::collections::HashSet;
+@@ -220,18 +221,7 @@
+     pub(crate) fn dispatch_initial_user_message(&mut self, queue: bool) {
+         if let Some(user_message) = self.initial_user_message.take() {
+             // Command-line input bypasses the composer, which normally records local recall.
+-            let mut entry = HistoryEntry {
+-                text: user_message.text.clone(),
+-                text_elements: user_message.text_elements.clone(),
+-                local_image_paths: user_message
+-                    .local_images
+-                    .iter()
+-                    .map(|image| image.path.clone())
+-                    .collect(),
+-                remote_image_urls: user_message.remote_image_urls.clone(),
+-                mention_bindings: user_message.mention_bindings.clone(),
+-                pending_pastes: Vec::new(),
+-            };
++            let mut entry = user_message.history_entry();
+             // CLI images have no composer elements. Give recalled attachments owned placeholders
+             // so the composer retains them when the user submits the recalled prompt again.
+             for index in 0..entry.local_image_paths.len() {
+@@ -816,6 +806,12 @@
+         self.restore_composer_state(self.composer_state_with_user_message(user_message));
+     }
+ 
++    pub(super) fn restore_literal_user_message(&mut self, user_message: UserMessage) {
++        let mut draft = self.composer_state_with_user_message(user_message);
++        draft.command_prefix = CommandPrefixHandling::NO_SHELL;
++        self.restore_composer_state(draft);
++    }
++
+     pub(super) fn composer_state_with_user_message(
+         &self,
+         user_message: UserMessage,
+@@ -917,7 +913,14 @@
+             pending_thread_settings: None,
+             initial_user_message: self.initial_user_message.clone(),
+             startup_submission: queue.startup_submission,
+-            composer: composer.has_content().then_some(composer),
++            composer: if let Some(review) = &self.prompt_review {
++                let mut draft =
++                    Self::composer_state_from_user_message(review.composer_message(), Vec::new());
++                draft.command_prefix = CommandPrefixHandling::NO_SHELL;
++                Some(draft)
++            } else {
++                composer.has_content().then_some(composer)
++            },
+             safety_buffering_prompt: prompt,
+             safety_buffering_source: self.safety_buffering_source,
+             pending_steers: queue.pending_steers,
+diff --git a/codex-rs/tui/src/chatwidget/reconnect.rs b/codex-rs/tui/src/chatwidget/reconnect.rs
+--- a/codex-rs/tui/src/chatwidget/reconnect.rs
++++ b/codex-rs/tui/src/chatwidget/reconnect.rs
+@@ -1,3 +1,4 @@
++// Modified from OpenAI Codex for /improve prompt review.
+ //! Disconnects preserve input and reconcile confirmed submissions before resuming unsent queues.
+ //! Unavailable threads retain uncertain prompts in recovered queues before clearing activity.
+ 
+@@ -27,6 +28,7 @@
+     fn pause_for_disconnect_inner(&mut self, preserve_startup_input: bool) {
+         // Local pickers can survive disconnect, but queued server prompts cannot.
+         self.bottom_pane.clear_delayed_prompts();
++        self.cancel_first_prompt_review();
+         self.permission_discovery = None;
+         self.invalidate_permission_discovery();
+         if !preserve_startup_input {
+@@ -184,6 +186,7 @@
+     }
+ 
+     pub(crate) fn pause_unavailable_thread(&mut self) {
++        self.cancel_first_prompt_review();
+         self.read_only_history = true;
+         self.sync_context_window_visibility();
+         self.refresh_status_line();
+diff --git a/codex-rs/tui/src/chatwidget/session_flow.rs b/codex-rs/tui/src/chatwidget/session_flow.rs
+--- a/codex-rs/tui/src/chatwidget/session_flow.rs
++++ b/codex-rs/tui/src/chatwidget/session_flow.rs
+@@ -1,3 +1,4 @@
++// Modified from OpenAI Codex for /improve prompt review.
+ //! Session configuration and thread-header orchestration for `ChatWidget`.
+ //! Confirmed model-picker changes can offer the flourish only on their original task; the app
+ //! checks the previous model when it applies the final selection.
+@@ -131,6 +132,12 @@
+         self.set_skills(/*skills*/ None);
+         self.session_network_proxy = session.network_proxy.clone();
+         let previous_thread_id = self.thread_id;
++        if previous_thread_id.is_some_and(|id| id != session.thread_id)
++            || session.forked_from_id.is_some()
++            || matches!(display, SessionConfiguredDisplay::SideConversation)
++        {
++            self.clear_first_prompt();
++        }
+         if previous_thread_id != Some(session.thread_id) || self.cloud_picker_selection.is_some() {
+             self.dismiss_stale_model_picker();
+         }
+@@ -401,6 +408,7 @@
+         rollout_path: Option<PathBuf>,
+         retained_turns: &[Turn],
+     ) {
++        self.clear_first_prompt();
+         self.current_rollout_path = rollout_path;
+         self.clear_background_terminals();
+         self.input_queue.clear();
+diff --git a/codex-rs/tui/src/chatwidget/slash_dispatch.rs b/codex-rs/tui/src/chatwidget/slash_dispatch.rs
+--- a/codex-rs/tui/src/chatwidget/slash_dispatch.rs
++++ b/codex-rs/tui/src/chatwidget/slash_dispatch.rs
+@@ -1,3 +1,4 @@
++// Modified from OpenAI Codex for /improve prompt review.
+ //! Slash-command dispatch and local-recall handoff for `ChatWidget`.
+ //!
+ //! `ChatComposer` parses slash input and stages recognized command text for local
+@@ -32,6 +33,24 @@
+     remote_image_urls: Vec<String>,
+     mention_bindings: Vec<MentionBinding>,
+     source: SlashCommandDispatchSource,
++}
++
++enum GoalControlCommand {
++    Clear,
++    Edit,
++    SetStatus(AppThreadGoalStatus),
++}
++
++impl GoalControlCommand {
++    fn parse(args: &str) -> Option<Self> {
++        match args.trim().to_ascii_lowercase().as_str() {
++            "clear" => Some(Self::Clear),
++            "edit" => Some(Self::Edit),
++            "pause" => Some(Self::SetStatus(AppThreadGoalStatus::Paused)),
++            "resume" => Some(Self::SetStatus(AppThreadGoalStatus::Active)),
++            _ => None,
++        }
++    }
+ }
+ 
+ const SIDE_STARTING_CONTEXT_LABEL: &str = "Side starting...";
+@@ -427,6 +446,11 @@
+                 self.input_queue.user_turn_pending_start = true;
+                 self.app_event_tx.compact();
+             }
++            SlashCommand::Improve => {
++                self.add_error_message(
++                    "Enter /improve followed by the draft to rewrite.".into(),
++                );
++            }
+             SlashCommand::Recap => {
+                 let Some(thread_id) = self.thread_id else {
+                     self.add_error_message(
+@@ -764,6 +788,20 @@
+         let trimmed = args.trim();
+         if trimmed.is_empty() {
+             self.dispatch_command(cmd);
++            return;
++        }
++
++        if cmd == SlashCommand::Improve
++            && (self.thread_id.is_none()
++                || self.blocks_direct_input
++                || self.read_only_history
++                || self.thread_stream_disconnected
++                || self.has_misalignment_policy_violation())
++        {
++            self.add_error_message(format!(
++                "Open a writable session to use /{}.",
++                cmd.command()
++            ));
+             return;
+         }
+ 
+@@ -1096,49 +1134,32 @@
+                     }
+                     return;
+                 }
+-                enum GoalControlCommand {
+-                    Clear,
+-                    SetStatus(AppThreadGoalStatus),
+-                }
+-                let control_command = match trimmed.to_ascii_lowercase().as_str() {
+-                    "clear" => Some(GoalControlCommand::Clear),
+-                    "edit" => {
+-                        self.app_event_tx.send(AppEvent::OpenThreadGoalEditor {
+-                            thread_id: self.thread_id,
+-                        });
+-                        if source == SlashCommandDispatchSource::Live {
+-                            self.clear_live_goal_submission();
++                if let Some(command) = GoalControlCommand::parse(trimmed) {
++                    match (command, self.thread_id) {
++                        (GoalControlCommand::Edit, thread_id) => {
++                            self.app_event_tx
++                                .send(AppEvent::OpenThreadGoalEditor { thread_id });
+                         }
+-                        return;
+-                    }
+-                    "pause" => Some(GoalControlCommand::SetStatus(AppThreadGoalStatus::Paused)),
+-                    "resume" => Some(GoalControlCommand::SetStatus(AppThreadGoalStatus::Active)),
+-                    _ => None,
+-                };
+-                if let Some(command) = control_command {
+-                    let Some(thread_id) = self.thread_id else {
+-                        self.add_info_message(
+-                            GOAL_USAGE.to_string(),
+-                            Some(
+-                                "The session must start before you can change a goal.".to_string(),
+-                            ),
+-                        );
+-                        if source == SlashCommandDispatchSource::Live {
+-                            self.clear_live_goal_submission();
+-                        }
+-                        return;
+-                    };
+-                    match command {
+-                        GoalControlCommand::Clear => {
++                        (GoalControlCommand::Clear, Some(thread_id)) => {
+                             self.app_event_tx
+                                 .send(AppEvent::ClearThreadGoal { thread_id });
++                            self.append_message_history_entry(format!("/goal {trimmed}"));
+                         }
+-                        GoalControlCommand::SetStatus(status) => {
++                        (GoalControlCommand::SetStatus(status), Some(thread_id)) => {
+                             self.app_event_tx
+                                 .send(AppEvent::SetThreadGoalStatus { thread_id, status });
++                            self.append_message_history_entry(format!("/goal {trimmed}"));
++                        }
++                        (_, None) => {
++                            self.add_info_message(
++                                GOAL_USAGE.to_string(),
++                                Some(
++                                    "The session must start before you can change a goal."
++                                        .to_string(),
++                                ),
++                            );
+                         }
+                     }
+-                    self.append_message_history_entry(format!("/goal {trimmed}"));
+                     if source == SlashCommandDispatchSource::Live {
+                         self.clear_live_goal_submission();
+                     }
+@@ -1184,16 +1205,71 @@
+                     }
+                     return;
+                 };
+-                let history_objective = draft.objective.clone();
+-                self.app_event_tx.send(AppEvent::SetThreadGoalDraft {
+-                    thread_id,
+-                    draft,
+-                    mode: ThreadGoalSetMode::ConfirmIfExists,
+-                });
+-                self.append_message_history_entry(format!("/goal {history_objective}"));
++                self.submit_goal_draft(thread_id, draft);
+                 if source == SlashCommandDispatchSource::Live {
+                     self.clear_live_goal_submission();
+                 }
++            }
++            SlashCommand::Improve => {
++                let mut message = self.prepared_inline_user_message(
++                    args,
++                    text_elements,
++                    local_images,
++                    remote_image_urls,
++                    mention_bindings,
++                    source,
++                );
++                let Some(thread_id) = self.thread_id else {
++                    self.restore_user_message_to_composer(message);
++                    self.add_error_message(
++                        "Open a writable session to use /improve.".into(),
++                    );
++                    return;
++                };
++                let (context_tx, context_rx) = tokio::sync::oneshot::channel();
++                match parse_slash_name(&message.text) {
++                    Some(("goal", objective, offset)) => {
++                        let error = if !self.config.features.enabled(Feature::Goals) {
++                            Some("Goals are disabled in this session.")
++                        } else if objective.trim().is_empty()
++                            || GoalControlCommand::parse(objective).is_some()
++                        {
++                            Some(
++                                "Use /improve /goal followed by the objective you want to rewrite.",
++                            )
++                        } else {
++                            None
++                        };
++                        if let Some(error) = error {
++                            self.restore_user_message_to_composer(message);
++                            self.add_error_message(error.to_owned());
++                            return;
++                        }
++                        message.text_elements =
++                            slash_args_elements(objective, offset, &message.text_elements);
++                        message.text.drain(..offset);
++                        self.open_prompt_review(message, context_rx, Some(thread_id));
++                    }
++                    Some((name, _, _))
++                        if find_slash_command(
++                            name,
++                            self.builtin_command_flags(),
++                            &self.current_model_service_tier_commands(),
++                        )
++                        .is_some() =>
++                    {
++                        self.restore_user_message_to_composer(message);
++                        self.add_error_message(
++                            "Run the slash command directly in the composer.".into(),
++                        );
++                        return;
++                    }
++                    _ => self.open_session_prompt_review(message, context_rx),
++                }
++                self.app_event_tx.send(AppEvent::ImprovePrompt {
++                    thread_id,
++                    context_tx,
++                });
+             }
+             SlashCommand::Side | SlashCommand::Btw if !trimmed.is_empty() => {
+                 let Some(parent_thread_id) = self.thread_id else {
+@@ -1238,6 +1314,16 @@
+         if source == SlashCommandDispatchSource::Live && cmd != SlashCommand::Goal {
+             self.bottom_pane.drain_pending_submission_state();
+         }
++    }
++
++    pub(super) fn submit_goal_draft(&mut self, thread_id: ThreadId, draft: GoalDraft) {
++        let history = format!("/goal {}", draft.objective);
++        self.app_event_tx.send(AppEvent::SetThreadGoalDraft {
++            thread_id,
++            draft,
++            mode: ThreadGoalSetMode::ConfirmIfExists,
++        });
++        self.append_message_history_entry(history);
+     }
+ 
+     pub(super) fn submit_queued_slash_prompt(
+@@ -1439,6 +1525,7 @@
+             | SlashCommand::Fork
+             | SlashCommand::Init
+             | SlashCommand::Compact
++            | SlashCommand::Improve
+             | SlashCommand::Review
+             | SlashCommand::Model
+             | SlashCommand::Presets
+@@ -1475,11 +1562,12 @@
+         if !self.active_side_conversation || cmd.available_in_side_conversation() {
+             return true;
+         }
+-        self.add_error_message(format!(
++        let message = format!(
+             "'/{}' is unavailable in side conversations. {SIDE_SLASH_COMMAND_UNAVAILABLE_HINT}",
+             cmd.command()
+-        ));
+-        if !cmd.requires_dispatch_validation() {
++        );
++        self.add_error_message(message);
++        if !cmd.requires_dispatch_validation() && cmd != SlashCommand::Improve {
+             self.bottom_pane.drain_pending_submission_state();
+         }
+         false
+diff --git a/codex-rs/tui/src/chatwidget/turn_runtime.rs b/codex-rs/tui/src/chatwidget/turn_runtime.rs
+--- a/codex-rs/tui/src/chatwidget/turn_runtime.rs
++++ b/codex-rs/tui/src/chatwidget/turn_runtime.rs
+@@ -1,3 +1,4 @@
++// Modified from OpenAI Codex for /improve prompt review.
+ //! Agent turn lifecycle and runtime bookkeeping for `ChatWidget`.
+ //!
+ //! This module owns task start/completion state, runtime metrics, plan updates,
+@@ -339,6 +340,7 @@
+     pub(crate) fn has_unsent_input(&self) -> bool {
+         !self.composer_is_empty()
+             || self.has_undispatched_input()
++            || self.prompt_review.is_some()
+             || self.pending_image_submission.is_some()
+             || self.has_queued_follow_up_messages()
+     }
+diff --git a/codex-rs/tui/src/first_prompt.rs b/codex-rs/tui/src/first_prompt.rs
+new file mode 100644
+--- /dev/null
++++ b/codex-rs/tui/src/first_prompt.rs
+@@ -0,0 +1,141 @@
++// SPDX-License-Identifier: Apache-2.0
++//! Run the one-shot Codex prompt improver for an explicit composer review.
++
++use serde::Deserialize;
++use serde::de::DeserializeOwned;
++use serde_json::Value;
++use serde_json::json;
++use std::path::PathBuf;
++use std::process::Stdio;
++use std::time::Duration;
++use tokio::io::AsyncReadExt;
++use tokio::io::AsyncWriteExt;
++use tokio::process::Child;
++use tokio::process::Command;
++
++fn helper_path() -> Result<PathBuf, String> {
++    std::env::var_os("CODEX_IMPROVE_HELPER")
++        .map(PathBuf::from)
++        .filter(|path| path.is_absolute() && path.is_file())
++        .ok_or_else(|| {
++            "Set CODEX_IMPROVE_HELPER to the full path of prompt_improver.py.".into()
++        })
++}
++
++pub(crate) async fn improve(
++    draft: String,
++    context: String,
++    cwd: PathBuf,
++    profile: Option<String>,
++) -> Result<String, String> {
++    #[derive(Deserialize)]
++    struct Rewrite {
++        text: String,
++    }
++
++    let mut command = Command::new("python3");
++    command
++        .arg("-I")
++        .arg("-B")
++        .arg(helper_path()?)
++        .current_dir(cwd)
++        .env(
++            "CODEX_PROMPT_CODEX",
++            std::env::current_exe().map_err(|err| err.to_string())?,
++        );
++    if let Some(profile) = profile {
++        command.env("CODEX_PROMPT_PROFILE", profile);
++    } else {
++        command.env_remove("CODEX_PROMPT_PROFILE");
++    }
++    let payload = if std::env::var("CODEX_IMPROVE_CONTEXT").as_deref() == Ok("1") {
++        json!({"draft": draft, "context": context})
++    } else {
++        json!({"draft": draft})
++    };
++    let result: Rewrite = run(command, payload, 900).await?;
++    Ok(result.text)
++}
++
++pub(crate) fn check_text(text: &str) -> Result<(), String> {
++    if text.trim().is_empty()
++        || text
++            .chars()
++            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
++    {
++        Err("The helper returned an empty draft or invalid control characters.".into())
++    } else {
++        Ok(())
++    }
++}
++
++// Aborting a review must also cancel the nested Codex process. Keep the child
++// unreaped until its pipes close so cancellation cannot signal a reused PID.
++struct Helper(Child);
++
++impl Drop for Helper {
++    fn drop(&mut self) {
++        #[cfg(unix)]
++        if let Some(pid) = self.0.id() {
++            // SAFETY: process_group(0) made this still-unreaped child the group leader.
++            unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
++        }
++    }
++}
++
++async fn run<T: DeserializeOwned>(
++    mut command: Command,
++    payload: Value,
++    seconds: u64,
++) -> Result<T, String> {
++    #[cfg(unix)]
++    command.process_group(0);
++    let mut helper = Helper(
++        command
++            .stdin(Stdio::piped())
++            .stdout(Stdio::piped())
++            .stderr(Stdio::piped())
++            .kill_on_drop(true)
++            .spawn()
++            .map_err(|err| format!("Could not start the prompt helper: {err}"))?,
++    );
++    let request = payload.to_string();
++    let mut stdin = helper.0.stdin.take().expect("piped stdin");
++    let mut stdout = helper.0.stdout.take().expect("piped stdout");
++    let mut stderr = helper.0.stderr.take().expect("piped stderr");
++    let mut out = Vec::new();
++    let mut errors = Vec::new();
++    let status = tokio::time::timeout(Duration::from_secs(seconds), async {
++        let write = async move {
++            stdin.write_all(request.as_bytes()).await?;
++            drop(stdin);
++            Ok::<(), std::io::Error>(())
++        };
++        tokio::try_join!(
++            write,
++            stdout.read_to_end(&mut out),
++            stderr.read_to_end(&mut errors)
++        )?;
++        helper.0.wait().await
++    })
++    .await
++    .map_err(|_| "The prompt helper timed out.".to_string())?
++    .map_err(|err| format!("Prompt helper communication failed: {err}"))?;
++    if !status.success() {
++        let message: String = String::from_utf8_lossy(&errors)
++            .lines()
++            .next()
++            .unwrap_or("")
++            .chars()
++            .filter(|c| !c.is_control())
++            .take(240)
++            .collect();
++        return Err(if message.is_empty() {
++            format!("Prompt helper exited with {status}.")
++        } else {
++            message
++        });
++    }
++    serde_json::from_slice(&out)
++        .map_err(|_| "The prompt helper returned an invalid response.".into())
++}
+diff --git a/codex-rs/tui/src/lib.rs b/codex-rs/tui/src/lib.rs
+--- a/codex-rs/tui/src/lib.rs
++++ b/codex-rs/tui/src/lib.rs
+@@ -1,3 +1,4 @@
++// Modified from OpenAI Codex for /improve prompt review.
+ // Forbid accidental stdout/stderr writes in the *library* portion of the TUI.
+ // The standalone `codex-tui` binary prints a short help message before the
+ // alternate‑screen mode starts; that file opts‑out locally via `allow`.
+@@ -188,6 +189,7 @@
+ mod local_settings;
+ mod rendered_selection;
+ pub use live_wrap::RowBuilder;
++mod first_prompt;
+ mod local_chatgpt_auth;
+ mod managed_new_thread_defaults;
+ mod markdown;
+diff --git a/codex-rs/tui/src/slash_command.rs b/codex-rs/tui/src/slash_command.rs
+--- a/codex-rs/tui/src/slash_command.rs
++++ b/codex-rs/tui/src/slash_command.rs
+@@ -1,3 +1,4 @@
++// Modified from OpenAI Codex for /improve prompt review.
+ use strum::IntoEnumIterator;
+ use strum_macros::AsRefStr;
+ use strum_macros::EnumIter;
+@@ -41,6 +42,7 @@
+     Compact,
+     Config,
+     Recap,
++    Improve,
+     Plan,
+     Voice,
+     Goal,
+@@ -101,6 +103,7 @@
+             SlashCommand::Init => "create an AGENTS.md file with instructions for Codex",
+             SlashCommand::Compact => "summarize conversation to prevent hitting the context limit",
+             SlashCommand::Recap => "summarize the current conversation now",
++            SlashCommand::Improve => "rewrite a draft for review",
+             SlashCommand::Review => "review my current changes and find issues",
+             SlashCommand::Rename => "rename the current thread",
+             SlashCommand::Resume => "resume a saved chat",
+@@ -187,6 +190,7 @@
+                 | SlashCommand::Clear
+                 | SlashCommand::Fork
+                 | SlashCommand::Plan
++                | SlashCommand::Improve
+                 | SlashCommand::Goal
+                 | SlashCommand::Voice
+                 | SlashCommand::Ide
+@@ -291,6 +295,7 @@
+             | SlashCommand::MemoryDrop
+             | SlashCommand::MemoryUpdate => false,
+             SlashCommand::Diff
++            | SlashCommand::Improve
+             | SlashCommand::Archive
+             | SlashCommand::Resume
+             | SlashCommand::Model
+diff --git a/codex-rs/tui/src/chatwidget/user_messages.rs b/codex-rs/tui/src/chatwidget/user_messages.rs
+--- a/codex-rs/tui/src/chatwidget/user_messages.rs
++++ b/codex-rs/tui/src/chatwidget/user_messages.rs
+@@ -1,3 +1,4 @@
++// Modified from OpenAI Codex for /improve prompt review.
+ //! User-message models and helpers for the chat widget.
+ //!
+ //! The app-server preserves user input as structured chunks, while chat history
+@@ -231,6 +232,23 @@
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub(crate) struct ThreadInputStateRestoreMode {
+     pub(crate) preserve_in_flight_turn: bool,
++}
++
++impl UserMessage {
++    pub(super) fn history_entry(&self) -> crate::bottom_pane::HistoryEntry {
++        crate::bottom_pane::HistoryEntry {
++            text: self.text.clone(),
++            text_elements: self.text_elements.clone(),
++            local_image_paths: self
++                .local_images
++                .iter()
++                .map(|image| image.path.clone())
++                .collect(),
++            remote_image_urls: self.remote_image_urls.clone(),
++            mention_bindings: self.mention_bindings.clone(),
++            pending_pastes: Vec::new(),
++        }
++    }
+ }
+ 
+ impl From<String> for UserMessage {
+diff --git a/codex-rs/tui/src/history_cell/messages.rs b/codex-rs/tui/src/history_cell/messages.rs
+--- a/codex-rs/tui/src/history_cell/messages.rs
++++ b/codex-rs/tui/src/history_cell/messages.rs
+@@ -1,3 +1,4 @@
++// Modified from OpenAI Codex for /improve prompt review.
+ //! User, assistant, reasoning, and streaming message history cells.
+ //! Completed reasoning is retained in the expanded transcript, not compact scrollback.
+ 
+@@ -652,6 +653,10 @@
+         self
+     }
+ 
++    pub(crate) fn original_markdown(&self) -> &str {
++        &self.markdown_source
++    }
++
+     /// Create a finalized source-backed assistant message cell.
+     ///
+     /// `markdown_source` must be the raw source accumulated by the stream controller, not already
