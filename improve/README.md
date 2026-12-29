@@ -1,20 +1,21 @@
-# /improve
+<h1 align="center"><a href="https://github.com/nuvrix1/course-workflow/blob/main/docs/rights.md#readme-mascot"><img src="https://raw.githubusercontent.com/nuvrix1/course-workflow/6772d27847125b85609e429a3a9aa2395612d0a0/docs/previews/gpt-dragon.svg" width="52" align="absmiddle" alt="GPT, the white dragon girl" title="White dragon girl by ZipZipPipe · Noncommercial use"></a> /improve</h1>
+<p align="center"><strong>GPT is the GOAT</strong></p>
 
-Edit a draft in the Codex terminal composer or rewrite it from a Python script. The helper runs a separate ephemeral Codex process in a read-only sandbox. It disables shell access, web search, plugins and configured MCP servers for the rewrite.
+Rewrite a draft with a separate, read-only Codex process. Your provider receives the draft and any context you include. Logging and charges may apply.
 
-## Standalone
+## Python
 
-Use Python 3.10 or later and a configured Codex CLI with structured output support. Run in a trusted directory. The configured provider receives the draft and any supplied context, may retain logs and may charge for the request.
+Use Python 3.10+ and a configured Codex CLI with structured output. Run from the trusted `improve/` directory.
 
 ```sh
 printf '%s\n' '{"draft":"Summarize the two options."}' | python3 -I prompt_improver.py
 ```
 
-Input is a JSON object with a required `draft` string and an optional `context` string. Output has one `text` field.
+Input takes a `draft` string and optional `context` string. Output is JSON with a `text` field.
 
-## Composer integration
+## Codex composer
 
-Use the upstream Rust build prerequisites for [OpenAI Codex](https://github.com/openai/codex). Run from this directory with a fresh checkout of the target release.
+Install the [Codex build dependencies](https://github.com/openai/codex) and apply the patch to the matching release.
 
 ```sh
 export CODEX_IMPROVE_HELPER="$PWD/prompt_improver.py"
@@ -25,15 +26,8 @@ cd codex/codex-rs
 cargo build --bin codex -p codex-cli
 ```
 
-Run the built executable with the absolute helper path exported. Enter `/improve` followed by a draft in an active session. Edit the result, press Enter to send, Tab to queue or Esc to restore the draft. Shift+Tab opens the action menu. Use `/improve /goal` followed by an objective when goals are enabled.
+Run the built CLI with the helper path exported. Type `/improve` followed by your draft. Edit the rewrite, then use Enter to send, Tab to queue, Esc to restore or Shift+Tab for more actions. With goals enabled, use `/improve /goal` followed by the objective.
 
-By default the composer passes only the draft as rewrite input. Set `CODEX_IMPROVE_CONTEXT=1` to include recent exchanges and proposed plans from the active thread. Check the local CLI profile and provider before enabling context, especially with remote sessions. Set `CODEX_IMPROVE_MODEL` or `CODEX_IMPROVE_LANGUAGE` to override the CLI model or the draft language.
+By default, only the draft is sent. Set `CODEX_IMPROVE_CONTEXT=1` to include recent exchanges and plans. Override the model or language with `CODEX_IMPROVE_MODEL` or `CODEX_IMPROVE_LANGUAGE`.
 
-The patch changes Codex command dispatch, history handling and the composer to support prompt review.
-
-## License
-
-The helper and patch use the [Apache License, Version 2.0](LICENSE).
-The patch adapts OpenAI Codex (Copyright 2025 OpenAI). It marks changes
-in each affected Rust file. Keep the [upstream attribution](NOTICE)
-and applicable notices with redistributed copies.
+The helper and patch use [Apache 2.0](LICENSE). The patch adapts OpenAI Codex (Copyright 2025 OpenAI). Keep the [NOTICE](NOTICE) and change notices when redistributing.

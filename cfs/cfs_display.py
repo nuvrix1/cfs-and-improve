@@ -1,4 +1,4 @@
-"""Render queue counts and session IDs without consulting client files."""
+"""Format queue and session data for the terminal."""
 
 import os
 import re
@@ -19,7 +19,7 @@ SGR = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def display_rows(result, *, expanded_btw=()):
-    """Nest child sessions for display. Missing parents are inert anchors."""
+    """Group forks under real or placeholder parents."""
     sessions = result.get("sessions", [])
     by_id = {row["session_id"]: row for row in sessions}
     parents = {}
@@ -27,7 +27,7 @@ def display_rows(result, *, expanded_btw=()):
         parent = row.get("parent_session_id")
         if row.get("is_btw") and parent and parent != row["session_id"]:
             parents[row["session_id"]] = parent
-    # Malformed/cyclic relationships must not hide real gateway sessions.
+    # Break cycles so all sessions stay visible.
     for child in list(parents):
         seen, current = {child}, parents[child]
         while current in parents and current not in seen:

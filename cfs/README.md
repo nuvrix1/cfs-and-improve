@@ -1,12 +1,13 @@
-# CFS
+<h1 align="center"><a href="https://github.com/nuvrix1/course-workflow/blob/main/docs/rights.md#readme-mascot"><img src="https://raw.githubusercontent.com/nuvrix1/course-workflow/6772d27847125b85609e429a3a9aa2395612d0a0/docs/previews/gpt-dragon.svg" width="52" align="absmiddle" alt="GPT, the white dragon girl" title="White dragon girl by ZipZipPipe · Noncommercial use"></a> CFS</h1>
+<p align="center"><strong>GPT is the GOAT</strong></p>
 
-Hold Responses API requests until you select which sessions may run. CFS provides a Linux loopback proxy and a terminal panel with a local control socket.
+Queue Responses API requests and choose which sessions can run.
 
-## Run
+## Start the gateway
 
-Use Python 3.11 or later. Run the client, gateway and trusted HTTP backend as the same Linux user. CFS checks connection ownership through the kernel TCP tables, which may be unavailable in restricted containers.
+Use Python 3.11+ on Linux. Run the client, gateway and trusted HTTP backend as the same user. CFS checks socket ownership in `/proc/self/net` and forwards credentials to the backend.
 
-Start your backend, then supply its local HTTP origin. For a backend listening on port 9000, run the following in this directory.
+From `cfs/`, replace port 9000 with your backend port.
 
 ```sh
 python3 -m venv .venv
@@ -15,28 +16,23 @@ python3 -m pip install -r requirements.txt
 python3 gateway.py serve --upstream http://127.0.0.1:9000 --port 8000
 ```
 
-Set the client's API base to `http://127.0.0.1:8000/v1`. Each generation request needs a `session-id` header containing a canonical UUID. The gateway accepts POST requests to `/responses` and `/responses/compact`, with or without a `/v1` prefix. GET and HEAD requests to `/models` and `/v1/models` pass without a grant. WebSocket upgrades are unsupported.
+Set the client base URL to `http://127.0.0.1:8000/v1`. Send a canonical UUID in `session-id` with each POST to `/responses` or `/responses/compact`. GET and HEAD to `/models` pass without approval. The `/v1` prefix is optional. WebSockets are unsupported.
 
-In another terminal in the same directory, activate the environment and open the panel.
+## Allow a session
 
-```sh
-. .venv/bin/activate
-./cfs
-```
+In a second terminal in `cfs/`, run `. .venv/bin/activate` and `./cfs`.
 
 | Key | Action |
 | --- | --- |
-| Up / Down | Select a session |
-| Enter, then y | Permit the selected session |
-| n or Esc | Cancel confirmation |
-| f | Expand or collapse a fork group |
-| p | Clear all grants and hold new requests |
+| ↑ / ↓ | Select a session |
+| Enter, then y | Allow it |
+| n or Esc | Cancel |
+| f | Fold or expand forks |
+| p | Pause new generation requests |
 | q | Close the panel |
 
-## Scripting and privacy
+`./cfs --allow UUID [UUID ...]` replaces **all** grants. `./cfs --pause` clears them. Active requests can finish. Restarting drops grants and queued requests. Use `./cfs --json --brief` for counts without session IDs.
 
-Use `./cfs --allow "$SESSION_ID"` with one or more UUIDs to **replace the entire permitted set**. Use `./cfs --pause` to clear it. Work already in progress can finish. Restarting discards all grants and queued work. See `python3 gateway.py serve --help` for queue and memory limits.
+HTTP 429, 503 or repeated 502 errors pause new requests. Before resuming, check whether retrying is safe. CFS can retry requests with no forwarded output. It never replays a partial stream.
 
-Use `./cfs --json --brief` for counts and the admission mode. Full status includes session identifiers. The gateway keeps queued bodies in memory and forwards client headers, including credentials, to the selected backend. Only use a trusted backend. For separate instances use distinct gateway ports and a different private `--runtime-dir` for each gateway and its matching controller.
-
-HTTP 429, 503 or repeated 502 responses suspend generation. If the gateway has not forwarded output, it can retry the failed request after a new grant. Check whether repeating the work is safe before resuming. A structured 503 inside an event stream suspends new generation and passes the stream through once.
+For multiple gateways, use separate ports and private `--runtime-dir` paths. Give each controller its gateway’s path.

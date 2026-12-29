@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Local session queue for a Responses API backend.
-
-Each session needs an explicit grant. The gateway suspends new work on
-upstream overload. Grants, counters and queued bodies stay in memory.
-"""
+"""Queue local Responses API requests until a session has a grant."""
 
 from __future__ import annotations
 
@@ -155,11 +151,9 @@ def _response_has_id(value: dict[str, Any]) -> bool:
 
 
 class _UpstreamFreezeObserver:
-    """Recognize terminal upstream failures with bounded SSE event storage.
+    """Check terminal SSE failures, limiting each event separately.
 
-    Each event has its own byte limit. Discarding a malformed or oversized
-    event must not hide a later failure in a long response. Only structured
-    terminal events count; generated text and tool arguments are never scanned.
+    Skip oversized events and keep checking later ones. Ignore generated text.
     """
 
     def __init__(self):
@@ -201,8 +195,7 @@ class _UpstreamFreezeObserver:
                 return False
             self._skip_lf = chunk[end] == 13
             if self._discard:
-                # An empty physical line ends even a discarded event. A
-                # chunk starting mid-line does not itself make that line empty.
+                # A blank physical line ends even a discarded event. A chunk boundary may split a line.
                 empty_line = not self._line_open
                 self._first_line = False
                 if empty_line:
@@ -265,12 +258,7 @@ class _UpstreamFreezeObserver:
 
 
 class _ResponseSuccessObserver:
-    """Observe a bounded copy without changing or delaying forwarded bytes.
-
-    Success is only evidence at clean upstream EOF. Once inspection is invalid
-    or too large, stop retaining bytes and conservatively decline to reset the
-    failure counter. The proxy continues forwarding the original response.
-    """
+    """Forward unchanged. Only a fully inspected response at clean EOF resets failures."""
 
     def __init__(self, content_type: str, *, compact: bool = False):
         media_type = content_type.split(";", 1)[0].strip().lower()
@@ -304,8 +292,7 @@ class _ResponseSuccessObserver:
             return
         position = 0
         while position < len(chunk) and self._valid:
-            # A CR may terminate a line at a chunk boundary; its optional LF
-            # belongs to the same delimiter, not a second empty line.
+            # Count CRLF as one delimiter even across chunks.
             if self._skip_lf:
                 self._skip_lf = False
                 if chunk[position] == 10:
@@ -390,8 +377,7 @@ class _ResponseSuccessObserver:
         if not self._valid:
             return False
         if self._sse:
-            # An unterminated event is not dispatched by SSE. Even after an
-            # earlier completion it may be a truncated failure event.
+            # A truncated last event may hide a failure after completion.
             return (self._completed and not self._line and not self._data
                     and self._event_name is None)
         try:
@@ -419,12 +405,9 @@ def _session_uuid(value: Any) -> str:
 
 
 def _request_session(request: web.Request) -> tuple[str | None, str | None]:
-    """Keep native root sessions distinct from fork prompt-cache affinity.
+    """A fork can retain the source session header for caching.
 
-    Codex may retain the source session's cache key in ``session-id`` after a
-    fork. Its native thread header and turn metadata identify the new root.
-    Only that coherent root tuple can override an otherwise valid header;
-    child threads remain grouped under their root session.
+    Use the new root only when its thread and turn metadata agree.
     """
     values = request.headers.getall("session-id", []) + request.headers.getall("session_id", [])
     if not values:
@@ -459,9 +442,7 @@ def _request_session(request: web.Request) -> tuple[str | None, str | None]:
                     and thread_id != metadata_thread):
                 return None, "conflicting_thread_id"
             if metadata_session is not None and metadata_session != session_id:
-                # The verified native fork shape is a root: session == thread.
-                # Partial/legacy metadata and conflicting child roots must not
-                # turn an unrelated cache/header ID into a selective allowance.
+                # Only matching root IDs can override the cache header.
                 if metadata_session == metadata_thread == thread_id:
                     return metadata_session, None
                 return None, "conflicting_session_id"
@@ -472,21 +453,14 @@ def _request_session(request: web.Request) -> tuple[str | None, str | None]:
 
 def _request_parent_session(request: web.Request, session_id: str | None,
                             identity_error: str | None) -> str | None:
-    """Read native fork context for display without changing admission identity.
-
-    Only a coherent native root tuple establishes a fork. Real subagent
-    requests (whose thread differs from their session) remain grouped exactly
-    as before. Older native forks retain the source in the session/cache header
-    but omit the explicit forked-from metadata field.
-    """
+    """Group forks for display only. Older clients omit forked_from_thread_id."""
     if identity_error is not None or session_id is None:
         return None
     raw = request.headers.get("x-codex-turn-metadata")
     thread = request.headers.get("thread-id") or request.headers.get("thread_id")
     if raw is None or thread != session_id:
         return None
-    # _request_session already checked strict JSON, canonical UUIDs, aliases,
-    # and repeated metadata headers before this helper is called.
+    # _request_session has validated the headers and JSON.
     metadata = _strict_response_json(raw.encode("utf-8"))
     if not isinstance(metadata, dict) or not (
             metadata.get("session_id") == metadata.get("thread_id") == session_id):
@@ -529,8 +503,7 @@ class FreezeGateway:
         self._closed = False
         self._session: aiohttp.ClientSession | None = None
         self._resumed_sessions: frozenset[str] = frozenset()
-        # Parent session IDs are presentation context and never grant admission.
-        # None records conflicting observations and suppresses unsafe grouping.
+        # Parents only affect display. None suppresses conflicting links.
         self._session_parents: dict[str, str | None] = {}
         self._trigger_reason: str | None = None
         self._502_failures: deque[float] = deque()
@@ -570,8 +543,7 @@ class FreezeGateway:
             row["status"] = ("active" if row["active"] else
                              "waiting" if row["waiting"] and admitted else
                              "frozen" if row["waiting"] else "idle")
-        # Retain relations for allowed idle conversations, without accumulating
-        # every historical request seen by the long-running gateway.
+        # Keep idle grants and discard historical links.
         self._session_parents = {key: value for key, value in self._session_parents.items()
                                  if key in sessions}
         return {
@@ -641,16 +613,14 @@ class FreezeGateway:
 
     async def _clear_502_failures(self, generation: int, ticket: _Ticket) -> None:
         async with self._condition:
-            # Only completed work from the current admission generation can
-            # establish recovery. Late success must not erase a frozen window.
+            # Late success from an older grant cannot clear a freeze.
             if generation == self._generation and self._admission_allowed(ticket):
                 self._502_failures.clear()
 
     async def _should_freeze_502(self, generation: int) -> bool:
         """Record a current-generation upstream 502 and test its threshold."""
         async with self._condition:
-            # A request admitted before a manual resume may finish late. Do not
-            # let that old attempt consume the new generation's 502 budget.
+            # Ignore late failures from earlier grants.
             if generation != self._generation:
                 return False
             now = asyncio.get_running_loop().time()
@@ -716,9 +686,7 @@ class FreezeGateway:
                 self._condition.notify_all()
 
     def _refresh_ramp_locked(self) -> None:
-        # Count admission waiters, not requests still uploading a body. Keep
-        # the interval running across transient slot releases while a backlog
-        # remains, so short successful requests can also increase throughput.
+        # Ramp while requests await admission, even across brief slot releases.
         if (self._closed or self._current_limit >= self._ceiling
                 or self._first_eligible() is None):
             self._next_ramp_at = None
@@ -741,8 +709,7 @@ class FreezeGateway:
                     continue
                 self._current_limit = min(
                     self._ceiling, self._current_limit + self.config.ramp_step)
-                # Start a new interval from now. Delayed loop execution never
-                # banks missed intervals or releases several increments at once.
+                # Never accumulate missed increments.
                 self._next_ramp_at = None
                 self._refresh_ramp_locked()
                 self._condition.notify_all()
@@ -790,8 +757,7 @@ class FreezeGateway:
             if ticket.buffered + size > self.config.max_request_bytes:
                 raise web.HTTPRequestEntityTooLarge(
                     max_size=self.config.max_request_bytes, actual_size=ticket.buffered + size)
-            # No await separates the check and accounting; handlers run in the
-            # same event loop. Accepted bytes stay charged until handler exit.
+            # Charge bytes until exit. Keep the check and update in one event-loop turn.
             if self._buffered_bytes + size > self.config.max_buffered_bytes:
                 raise web.HTTPTooManyRequests(text="Local gateway buffered body limit reached.\n")
             self._buffered_bytes += size
@@ -800,11 +766,7 @@ class FreezeGateway:
         return b"".join(chunks)
 
     def _decode_request_body(self, request: web.Request, body: bytes) -> bytes:
-        """Inspect a bounded decoded copy, preserving the original wire body.
-
-        Decoding and parsing do not await, so at most one decoded request exists
-        at once, in addition to the aggregate budget for retained wire bodies.
-        """
+        """Inspect one bounded copy synchronously. Retain the original wire bytes."""
         limit = self.config.max_request_bytes
         encoding = request.headers.get("Content-Encoding", "identity").strip().lower()
         decoded = body
@@ -828,8 +790,7 @@ class FreezeGateway:
                 if ((parameters.content_size not in unknown and parameters.content_size > limit)
                         or parameters.window_size > max(1024, limit)):
                     raise web.HTTPRequestEntityTooLarge(max_size=limit, actual_size=limit + 1)
-                # The installed zstandard API passes this value to libzstd's
-                # byte-sized ZSTD_DCtx_setMaxWindowSize (despite older docs).
+                # This zstandard binding passes the window size to libzstd in bytes.
                 decoder = zstandard.ZstdDecompressor(max_window_size=max(1024, limit))
                 with decoder.stream_reader(io.BytesIO(body), read_across_frames=True) as source:
                     decoded = source.read(limit + 1)
@@ -870,8 +831,7 @@ class FreezeGateway:
             connector=connector,
             skip_auto_headers={"Accept-Encoding", "Content-Type", "User-Agent"},
         )
-        # aiohttp can retry disconnected reused connections for idempotent
-        # methods. Disable that transport retry as well as application retries.
+        # Disable aiohttp retries on reused connections too.
         self._session._retry_connection = False
         self._ramp_task = asyncio.create_task(self._ramp_loop(), name="cfs-ramp")
 
@@ -985,10 +945,7 @@ class FreezeGateway:
                             "X-Accel-Buffering": "no",
                         })
                         await downstream.prepare(request)
-                    # Codex times out while waiting for parsed SSE events;
-                    # comments are discarded by its SSE parser and do not reset
-                    # that deadline. Unknown valid JSON events reset the read
-                    # timeout and are then ignored by its Responses decoder.
+                    # Only parsed events reset the Codex timeout. Its decoder ignores unknown JSON events.
                     await downstream.write(
                         b'event: codex.freeze.keepalive\n'
                         b'data: {"type":"codex.freeze.keepalive"}\n\n')
@@ -1009,9 +966,7 @@ class FreezeGateway:
                           "code": code or f"upstream_http_{status}", "message": message},
             },
         }
-        # Codex recognizes response.failed; a generic event:error can be ignored
-        # and become an uninformative incomplete-stream error. Keep the real
-        # status/code: Codex's own configured retries remain its decision.
+        # Codex recognizes response.failed. Preserve the error code for client retries.
         await downstream.write(b"event: response.failed\ndata: " +
                                json.dumps(payload).encode("utf-8") + b"\n\n")
         await downstream.write_eof()
@@ -1019,7 +974,6 @@ class FreezeGateway:
 
     @staticmethod
     async def _read_error_body(upstream: aiohttp.ClientResponse) -> bytes:
-        # At most 64 KiB are buffered, even for a pathological error body.
         try:
             return await upstream.content.readexactly(ERROR_BODY_LIMIT)
         except asyncio.IncompleteReadError as error:
@@ -1051,9 +1005,7 @@ class FreezeGateway:
         request["_freeze_upstream_started"] = True
         observer = None
         upstream_freeze = None
-        # Inspect only identity-encoded bodies. Decompressing a second copy of
-        # an arbitrary response would need a separate bounded decoder; lacking
-        # inspectable evidence must never imply that generation recovered.
+        # Only inspect identity encoding. Uninspected responses cannot establish recovery.
         if (success_generation is not None and 200 <= upstream.status < 300
                 and upstream.headers.get("Content-Encoding", "identity").strip().lower()
                 in {"", "identity"}):
@@ -1067,9 +1019,7 @@ class FreezeGateway:
             if observer is not None:
                 observer.feed(chunk)
             if upstream_freeze is not None and upstream_freeze.feed(chunk):
-                # The HTTP 200 stream may already contain output. Freeze
-                # admission before forwarding the terminal event, without
-                # releasing/requeueing this attempt or replaying partial work.
+                # Freeze before forwarding the terminal event. Never replay partial output.
                 assert success_generation is not None and upstream_freeze.status_code is not None
                 async with self._condition:
                     self._freeze_locked(f"upstream_http_{upstream_freeze.status_code}")
@@ -1082,8 +1032,7 @@ class FreezeGateway:
 
     async def proxy(self, request: web.Request) -> web.StreamResponse:
         freeze_eligible = request.method == "POST" and request.path in RESPONSE_PATHS
-        # Read-only metadata stays available to clients before a session exists.
-        # Every generation or other write requires an explicit session permit.
+        # Model metadata is available before session creation.
         metadata = (request.method in {"GET", "HEAD"} and request.path in {"/models", "/v1/models"}
                     and "Upgrade" not in request.headers)
         session_id, identity_error = _request_session(request)
@@ -1128,8 +1077,7 @@ class FreezeGateway:
                                 or await self._should_freeze_502(generation)
                             )
                         if should_freeze:
-                            # No response bytes have been forwarded from this
-                            # attempt. Stop all new admission before releasing it.
+                            # Freeze before releasing an attempt with no forwarded output.
                             await self._release_attempt(ticket, status)
                             response.close()
                             continue
@@ -1137,12 +1085,10 @@ class FreezeGateway:
                             request, response, downstream, ticket=ticket,
                             success_generation=generation if freeze_eligible else None)
                 except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as error:
-                    # No automatic network or partial-stream retries. Logging
-                    # only the exception class avoids leaking URLs/credentials.
+                    # Log only the exception type to protect credentials.
                     LOG.warning("upstream transport failed: %s", type(error).__name__)
                     if request.get("_freeze_upstream_started", False):
-                        # A successful response may already have been prepared
-                        # inside _forward_response. Close, never emit HTTP twice.
+                        # Close a prepared stream without sending a second response.
                         if request.transport is not None:
                             request.transport.close()
                         raise ConnectionResetError("upstream stream interrupted") from None
@@ -1180,16 +1126,14 @@ async def serve(config: GatewayConfig) -> None:
             if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
                 raise ValueError("refusing to replace a non-socket control path")
             control_path.unlink()
-        # Bind and chmod before accepting clients. The containing directory is
-        # private too, including during this brief socket creation interval.
+        # Restrict socket access before listening.
         control_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         control_socket.bind(str(control_path))
         socket_created = True
         control_path.chmod(0o600)
         control_socket.setblocking(False)
         await web.TCPSite(proxy_runner, config.listen_host, config.port).start()
-        # Expose the control API only after the proxy listener has bound, so a
-        # successful status request also proves HTTP startup succeeded.
+        # A successful control request must imply the HTTP listener is bound.
         await web.SockSite(control_runner, control_socket).start()
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
@@ -1216,13 +1160,13 @@ async def serve(config: GatewayConfig) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    command = commands.add_parser("serve", help="run the local proxy and Unix control socket")
+    command = commands.add_parser("serve", help="start the gateway and control socket")
     command.add_argument("--upstream", required=True, help="local HTTP backend URL")
     command.add_argument("--listen-host", default=GatewayConfig.listen_host)
     command.add_argument("--port", type=int, default=GatewayConfig.port)
     command.add_argument("--runtime-dir", type=Path, default=GatewayConfig.runtime_dir)
     command.add_argument("--max-inflight", type=int, default=GatewayConfig.max_inflight,
-                         help="concurrency ceiling (0 grows up to request capacity)")
+                         help="concurrency limit (0 uses request capacity)")
     command.add_argument("--initial-inflight", type=int, default=GatewayConfig.initial_inflight)
     command.add_argument("--ramp-step", type=int, default=1)
     command.add_argument("--ramp-interval", type=float, default=5.0)
@@ -1239,8 +1183,7 @@ def main() -> None:
     try:
         asyncio.run(serve(GatewayConfig(**args)))
     except (OSError, ValueError, RuntimeError) as error:
-        # Exception arguments can include credential-bearing URLs. Keep startup
-        # diagnostics generic; the exception type and local state are sufficient.
+        # Exception details can contain credentials.
         LOG.error("gateway startup failed (%s)", type(error).__name__)
         raise SystemExit(1) from None
 

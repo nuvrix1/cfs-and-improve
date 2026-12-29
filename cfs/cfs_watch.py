@@ -1,4 +1,4 @@
-"""Terminal status monitor with explicit, guarded single-session resume controls."""
+"""Select and allow one session at a time."""
 
 import asyncio
 from collections import deque
@@ -23,7 +23,7 @@ ESC = bytes([27])
 
 
 class KeyParser:
-    """Parse fragmented terminal keys; never interpret bracketed paste as controls."""
+    """Parse split key sequences and ignore bracketed paste."""
 
     def __init__(self):
         self.buffer = b""
@@ -39,7 +39,7 @@ class KeyParser:
                 end = ESC + b"[201~"
                 index = self.buffer.find(end)
                 if index < 0:
-                    # Retain a possible split closing delimiter, not the pasted text.
+                    # Keep only a possible closing delimiter.
                     self.buffer = self.buffer[-(len(end) - 1):]
                     return events
                 self.buffer = self.buffer[index + len(end):]
@@ -67,7 +67,7 @@ class KeyParser:
                         events.append({ESC + b"[A": "up", ESC + b"OA": "up",
                                        ESC + b"[B": "down", ESC + b"OB": "down"}.get(sequence, "unknown"))
                     continue
-                # Alt-key sequences are not bare confirmation keys.
+                # Reject Alt combinations as confirmation.
                 self.buffer = self.buffer[2:]
                 events.append("cancel")
                 continue
@@ -96,7 +96,7 @@ def canonical_id(value):
 
 
 def admission_guard(result):
-    """Only a recognized gateway snapshot may arm a resume confirmation."""
+    """Require a valid gateway snapshot before confirmation."""
     if not isinstance(result, dict) or result.get("service") != "cfs":
         return None
     generation = result.get("resume_generation")
@@ -168,7 +168,7 @@ class WatchSelection:
             self.selected_id = None
         if self.confirmation and not self.valid_confirmation(result):
             self.confirmation = None
-            self.message = "The queue changed. Select a session again."
+            self.message = "Queue changed. Select again."
 
     def move(self, result, direction):
         ids = list(self.visible_rows(result))
@@ -184,7 +184,7 @@ class WatchSelection:
     def arm(self, result, batch):
         row = self.visible_rows(result).get(self.selected_id)
         if row is None:
-            self.message = "Use the arrow keys to select a session."
+            self.message = "Select a session with Up or Down."
             return
         if row.get("is_parent_placeholder"):
             self.toggle_fold(result)
@@ -193,7 +193,7 @@ class WatchSelection:
             return
         guard = admission_guard(result)
         if guard is None:
-            self.message = "Check the gateway connection before resuming."
+            self.message = "Check the gateway connection."
             return
         self.confirmation = (self.selected_id, guard, batch)
         self.message = ""
@@ -208,7 +208,7 @@ class WatchSelection:
 
 
 async def guarded_resume(fetch, resume_panel, confirmation):
-    """Merge the selected session with the fresh manual allowlist."""
+    """Recheck the queue before granting access."""
     target, expected, _ = confirmation
     fresh = await fetch()
     if not canonical_id(target):
@@ -216,11 +216,11 @@ async def guarded_resume(fetch, resume_panel, confirmation):
     row = WatchSelection.rows(fresh).get(target)
     if (admission_guard(fresh) != expected or not row
             or row.get("admission") != "frozen"):
-        return fresh, "The queue changed. Select a session again."
+        return fresh, "Queue changed. Select again."
     allowed = {*fresh["resumed_sessions"], target}
     response = await resume_panel(target, fresh["gateway_instance"], fresh["resume_generation"])
     if response.get("conflict") is True:
-        return None, "The queue changed. Select a session again."
+        return None, "Queue changed. Select again."
     if (response.get("service") != "cfs"
             or response.get("paused") is not True or response.get("admission_mode") != "selective"
             or set(response.get("resumed_sessions", [])) != set(allowed)):
@@ -241,7 +241,7 @@ def interactive_terminal():
 
 
 def clipped_line(line, width):
-    """Clip by terminal cells while retaining only our renderer's SGR colors."""
+    """Clip to terminal width while preserving colors."""
     line = line.expandtabs(4)
     tokens = re.split(r"(\x1b\[[0-9;]*m)", line)
     plain = SGR.sub("", line)
@@ -293,7 +293,7 @@ class TerminalScreen:
 
     def draw(self, result, error, *, full, show_sessions, selection=None, message=""):
         columns, rows = self.size()
-        # Leave the last column unused to avoid automatic wrap on older terminals.
+        # Reserve the last column to prevent wrapping.
         width = max(1, columns - 1)
         color = "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
         if error:
@@ -320,7 +320,7 @@ class TerminalScreen:
             footer.insert(0, terminal_text(message, one_line=True))
         footer = footer[-max(0, rows - 1):] if rows > 1 else []
         limit = max(0, rows - len(footer))
-        # Keep the selected row visible when navigation goes below the viewport.
+        # Keep the selection visible.
         selected_line = next((index for index, line in enumerate(lines)
                               if SGR.sub("", line).startswith("> ")), None)
         if selected_line is not None and selected_line >= max(1, limit - 2) and limit > 3:
@@ -331,7 +331,7 @@ class TerminalScreen:
             if limit:
                 lines.append(f"{hidden} more lines")
         lines = lines[:limit] + footer
-        # Absolute cursor positions avoid scrolling even when the frame fills the screen.
+        # Use absolute positions to prevent scrolling.
         frame = "\x1b[H" + "".join(
             f"\x1b[{index};1H{clipped_line(line, width)}\x1b[0m\x1b[K"
             for index, line in enumerate(lines, 1)) + "\x1b[J"
@@ -342,7 +342,7 @@ class TerminalScreen:
 
 async def watch_status(fetch, *, interval=1.0, full=False, show_sessions=True,
                        resume_panel=None, pause=None):
-    """Watch continuously and require independent confirmation for sensitive actions."""
+    """Require a separate keypress to allow a session."""
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     stdin, stdout = sys.stdin, sys.stdout
@@ -367,7 +367,7 @@ async def watch_status(fetch, *, interval=1.0, full=False, show_sessions=True,
             return
         batch += 1
         events = parser.feed(value)
-        # A packet containing paste/multiple keys can never confirm a mutation.
+        # Accept only a single confirmation key.
         only_yes = events == ["yes"]
         keys.extend((batch, key, only_yes) for key in events)
         if "quit" in events:
@@ -396,13 +396,13 @@ async def watch_status(fetch, *, interval=1.0, full=False, show_sessions=True,
                     if (selection is not None and selection.confirmation
                             and (columns < 45 or rows < 8)):
                         selection.confirmation = None
-                        selection.message = "Resize the terminal to 45 columns and 8 rows."
+                        selection.message = "Use at least 45 columns and 8 rows."
                         changed = True
                     if pending in ready:
                         try:
                             result, error = pending.result(), False
                         except CONTROL_ERRORS:
-                            # Never leave a previous RUNNING/FROZEN state visible after a failure.
+                            # Discard stale queue state.
                             result, error = None, True
                         pending = None
                         next_refresh = time.monotonic() + interval
@@ -465,8 +465,7 @@ async def watch_status(fetch, *, interval=1.0, full=False, show_sessions=True,
                             selection.toggle_fold(result)
                             changed = True
                         elif selection.confirmation:
-                            # Enter twice, repeats, pasted y, or y from the arming
-                            # read are never accepted as confirmation.
+                            # Only a new keypress after the prompt can confirm.
                             if (key == "yes" and only_yes
                                     and key_batch > selection.confirmation[2]
                                     and selection.confirmation is rendered_confirmation
@@ -487,7 +486,7 @@ async def watch_status(fetch, *, interval=1.0, full=False, show_sessions=True,
                         elif key == "enter":
                             columns, rows = screen.size()
                             if columns < 45 or rows < 8:
-                                selection.message = "Resize the terminal to 45 columns and 8 rows."
+                                selection.message = "Use at least 45 columns and 8 rows."
                             elif not error and result is not None and pause_action is None:
                                 action_message = ""
                                 selection.arm(result, key_batch)
@@ -500,7 +499,7 @@ async def watch_status(fetch, *, interval=1.0, full=False, show_sessions=True,
             finally:
                 loop.remove_reader(descriptor)
     finally:
-        # A dispatched pause must survive closing the dashboard.
+        # Finish any dispatched pause on exit.
         if pause_action is not None:
             await asyncio.gather(pause_action, return_exceptions=True)
         tasks = [task for task in (pending, action, pause_action, stop_task)

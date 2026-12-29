@@ -1,4 +1,4 @@
-"""Edit a draft in a separate, ephemeral Codex invocation."""
+"""Rewrite a draft in an ephemeral Codex session."""
 
 import json
 import os
@@ -49,8 +49,7 @@ class PromptError(ValueError):
 
 
 def exec_failure(completed, stderr):
-    # The CLI logs the draft and any HTTP response body. Only report an HTTP
-    # status from its standard error marker, never the rest of the line.
+    # Only expose the status code. Logs can contain the draft and response.
     statuses = re.findall(rb"^ERROR: unexpected status ([45][0-9]{2})\b", stderr, re.MULTILINE)
     if statuses:
         status = int(statuses[-1])
@@ -65,17 +64,17 @@ def exec_failure(completed, stderr):
         return f"The provider returned HTTP {status}. {action}"
     for line in stderr.splitlines():
         if line.startswith((b"Failed to read output schema file ", b"Output schema file ")):
-            return "Codex could not load the rewrite output schema. Check local temporary file access."
+            return "Cannot read the output schema. Check temporary file access."
         if line.startswith((b"Error loading config.toml:", b"Error loading rules:")):
-            return "Codex could not load its local configuration. Check the CLI configuration and rules."
+            return "Check the Codex configuration and rules."
         if line.startswith((b"ERROR: Missing environment variable:", b"Error: Missing environment variable:")):
-            return "A provider environment variable is missing. Check credentials in the environment that launched Codex."
+            return "Missing provider variable. Check the environment that launched Codex."
         if line.startswith(b"Error: failed to initialize in-process app-server client"):
-            return "Codex could not initialize its local app server. Check the local installation."
+            return "Cannot start the Codex app server. Check the CLI installation."
     if completed.returncode < 0:
-        return "The local Codex rewrite process was interrupted. Retry the rewrite."
-    return (f"Codex exited with status {completed.returncode} before completing the rewrite. "
-            "Check the configured provider and retry.")
+        return "Rewrite interrupted. Try again."
+    return (f"Codex exited with status {completed.returncode}. "
+            "Check the provider and retry.")
 
 
 def improve(request):
@@ -106,24 +105,22 @@ def improve(request):
     for feature in DISABLED_FEATURES:
         base.extend(["--disable", feature])
 
-    # The active workspace may select a custom provider or add MCP servers.
-    # Keep the provider and disable each server for the edit. Codex merges
-    # empty TOML tables into inherited settings, so mcp_servers={} is insufficient.
+    # Codex merges empty tables, so disable inherited MCP servers individually.
     try:
         listing = subprocess.run(
             [*base, "mcp", "list", "--json"], stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
         )
     except OSError:
-        raise PromptError("Could not start the local Codex CLI. Check the Codex installation.") from None
+        raise PromptError("Cannot start Codex. Check the CLI installation.") from None
     try:
         servers = json.loads(listing.stdout)
     except ValueError:
-        raise PromptError("Could not read the MCP configuration. Check the local Codex configuration.") from None
+        raise PromptError("Check the Codex MCP configuration.") from None
     if not isinstance(servers, list) or not all(
         isinstance(server, dict) and isinstance(server.get("name"), str) for server in servers
     ):
-        raise PromptError("Codex could not identify the configured MCP servers.")
+        raise PromptError("Cannot identify configured MCP servers.")
     if servers:
         overrides = ", ".join(
             f'{json.dumps(server["name"], ensure_ascii=False)} = {{ enabled = false }}'
@@ -131,8 +128,7 @@ def improve(request):
         )
         base.extend(["-c", "mcp_servers={" + overrides + "}"])
 
-    # Codex opens this file by name. The private directory works through CLI
-    # launchers and on systems that restrict access to another process's fds.
+    # CLI launchers need a private schema path they can reopen.
     with tempfile.TemporaryDirectory(prefix="prompt-schema-") as schema_dir:
         schema = Path(schema_dir) / "schema.json"
         schema.write_text(json.dumps(OUTPUT_SCHEMA), encoding="utf-8")
@@ -179,9 +175,9 @@ def main():
     except PromptError as exc:
         sys.exit(str(exc))
     except subprocess.CalledProcessError as exc:
-        sys.exit(f"Codex configuration lookup failed with status {exc.returncode}. Check the local Codex configuration.")
+        sys.exit(f"Codex configuration error ({exc.returncode}). Check the CLI settings.")
     except (OSError, ValueError, HTTPException):
-        sys.exit("Could not prepare the local prompt editor. Check the CLI installation and provider configuration.")
+        sys.exit("Cannot start the editor. Check the CLI and provider settings.")
     print(json.dumps(result, ensure_ascii=False))
 
 

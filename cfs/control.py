@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Watch the local Codex request gate and manage its panel controls."""
+"""Inspect the queue and allow or pause sessions."""
 
 import argparse
 import asyncio
@@ -56,16 +56,16 @@ async def command(runtime_dir: Path, action: str, *, sessions: list[str] | None 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="cfs", description=__doc__, allow_abbrev=False)
     parser.add_argument("--runtime-dir", type=Path, default=Path.home() / ".local/state/cfs")
-    parser.add_argument("--json", action="store_true", help="print machine-readable status")
+    parser.add_argument("--json", action="store_true", help="print JSON")
     detail = parser.add_mutually_exclusive_group()
-    detail.add_argument("--brief", action="store_true", help="show counts without session IDs")
-    detail.add_argument("--full", action="store_true", help="expand all groups and show buffer usage")
+    detail.add_argument("--brief", action="store_true", help="omit session IDs")
+    detail.add_argument("--full", action="store_true", help="expand groups and show buffer usage")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--watch", "-w", nargs="?", const=1.0, type=refresh_interval,
-                      metavar="SECONDS", help="refresh in an interactive terminal")
+                      metavar="SECONDS", help="refresh the panel")
     mode.add_argument("--once", action="store_true", help="print one snapshot")
-    mode.add_argument("--pause", action="store_true", help="halt new generation requests")
-    mode.add_argument("--allow", nargs="+", metavar="UUID", help="replace the set of permitted sessions")
+    mode.add_argument("--pause", action="store_true", help="pause new generation requests")
+    mode.add_argument("--allow", nargs="+", metavar="UUID", help="replace all session grants")
     args = parser.parse_args(argv)
     runtime_dir = args.runtime_dir.expanduser()
     if args.watch and (args.json or not interactive_terminal()):
@@ -98,7 +98,7 @@ def main(argv=None):
         print(terminal_text(exc, one_line=True), file=sys.stderr)
         return 2
     except (OSError, aiohttp.ClientError, asyncio.TimeoutError, RuntimeError):
-        print("Check that the gateway is running in the specified directory.", file=sys.stderr)
+        print("Check the gateway and runtime directory.", file=sys.stderr)
         return 1
     if args.json:
         if args.brief:
